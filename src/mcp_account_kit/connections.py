@@ -1,0 +1,375 @@
+"""Hosted personal-only Connections UI built on ``signin-window`` (``BrowserAuth`` + ``Relay`` + ``LoginClient``).
+
+Personal-only (never shared): only the authenticated OIDC owner can start a sign-in window or disconnect
+their own provider connection. Requires the ``[web]`` optional dependency group at runtime.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+
+class ConnectionsConfigError(Exception):
+    """Missing or invalid configuration for the hosted Connections UI."""
+
+
+def subject_person_id(issuer: str, subject: str) -> str:
+    """Stable, filesystem-safe person identifier derived from immutable ``(issuer, subject)``."""
+    digest = hashlib.sha256(f"{issuer.rstrip('/')}\0{subject}".encode()).hexdigest()[:24]
+    return f"sub-{digest}"
+
+
+class ConnectionsAccountBackend(Protocol):
+    """Provider-owned account store contract consumed by ``PersonalConnections``."""
+
+    def ensure_person(
+        self,
+        person_id: str,
+        *,
+        identity: Any,
+        label: str | None = None,
+        explicit: bool = False,
+    ) -> None: ...
+
+    def is_disconnected(self, person_id: str) -> bool: ...
+
+    def is_signed_in(self, person_id: str) -> bool: ...
+
+    def begin_connect(self, person_id: str) -> str: ...
+
+    def publish_session(
+        self,
+        person_id: str,
+        *,
+        user_agent: str,
+        cookies: list[dict[str, Any]],
+        provider_user_id: str | None = None,
+        account_hint: str | None = None,
+        expected_attempt: str | None = None,
+    ) -> bool: ...
+
+    def disconnect(self, person_id: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class PersonalConnectionsConfig:
+    """Configuration for ``PersonalConnections`` and ``configured_browser_auth``."""
+
+    service_name: str
+    display_name: str
+    intro_text: str
+    env_prefix: str
+    public_url: str
+    login_url: str
+    login_token: str
+    state_dir: Path
+    issuer: str = ""
+    client_id: str = ""
+    required_group: str = ""
+    subject_mode: bool = False
+    account_claim: str = "person_id"
+    page_identity: Any = None
+    cookie_name: str = ""
+
+
+def configured_browser_auth(
+    config: PersonalConnectionsConfig,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Any, str | None]:
+    """Build ``(BrowserAuth, account_claim)`` from ``PersonalConnectionsConfig`` and environment overrides."""
+    from signin_window.oidc import BrowserAuth, OIDCConfig
+
+    source = os.environ if env is None else env
+    prefix = config.env_prefix
+    if not config.public_url:
+        raise ConnectionsConfigError(f"{prefix}_PUBLIC_URL is required for Connections")
+    try:
+        issuer = (config.issuer or source[f"{prefix}_CONNECTIONS_ISSUER"]).rstrip("/")
+        client_id = config.client_id or source[f"{prefix}_CONNECTIONS_CLIENT_ID"]
+        if not issuer or not client_id:
+            raise KeyError("issuer or client_id empty")
+        claim = (
+            None
+            if config.subject_mode
+            else (config.account_claim or source.get(f"{prefix}_CONNECTIONS_ACCOUNT_CLAIM", "person_id"))
+        )
+        required_group = config.required_group or source.get(
+            f"{prefix}_CONNECTIONS_GROUP",
+            f"mcp-{config.service_name}",
+        )
+        cookie_name = config.cookie_name or f"__Host-{config.service_name}-connections"
+        auth = BrowserAuth(
+            OIDCConfig(
+                issuer,
+                client_id,
+                config.public_url,
+                config.state_dir / "browser-sessions",
+                cookie_name=cookie_name,
+                required_group=required_group,
+                claim_names=() if claim is None else (claim,),
+            ),
+            identity=config.page_identity,
+            home="/connections/",
+        )
+        return auth, claim
+    except (ValueError, KeyError, OSError):
+        raise ConnectionsConfigError(
+            f"Configure {prefix}_CONNECTIONS_ISSUER and {prefix}_CONNECTIONS_CLIENT_ID for browser sign-in"
+        ) from None
+
+
+class PersonalConnections:
+    """OIDC-guarded personal-only Connections page + ``signin-window`` Relay wired to a backend."""
+
+    def __init__(
+        self,
+        backend: ConnectionsAccountBackend,
+        config: PersonalConnectionsConfig,
+        *,
+        auth: Any | None = None,
+        claim: str | None = None,
+        client: Any | None = None,
+    ) -> None:
+        from signin_window.client import LoginClient
+        from signin_window.page import PageText
+        from signin_window.relay import Relay
+
+        prefix = config.env_prefix
+        if not config.public_url or not config.login_url or not config.login_token:
+            raise ConnectionsConfigError(
+                f"Connections requires {prefix}_PUBLIC_URL, {prefix}_LOGIN_URL, and {prefix}_LOGIN_TOKEN"
+            )
+        self.backend = backend
+        self.config = config
+        if auth is None:
+            auth, resolved_claim = configured_browser_auth(config)
+            if claim is None:
+                claim = resolved_claim
+        elif claim is None and not config.subject_mode:
+            claim = config.account_claim or "person_id"
+        self.auth = auth
+        self.claim = claim
+        self.prefix = urlsplit(config.public_url).path.rstrip("/")
+        self.path = self.prefix + "/connections/"
+        self.client = client or LoginClient(config.login_url, config.login_token)
+        self.relay = Relay(
+            self.client,
+            config.public_url.rstrip("/") + "/connect",
+            authorize=self.authorize,
+            on_signed_in=self.on_signed_in,
+            text=PageText(service=config.display_name, reconnect=True),
+        )
+
+    def _person_id(self, ident: dict[str, Any]) -> str:
+        if self.config.subject_mode:
+            sub = ident.get("subject") or ident.get("sub")
+            if not sub:
+                raise ConnectionsConfigError("OIDC session missing subject")
+            return subject_person_id(self.auth.config.issuer, str(sub))
+        raw_claims = ident.get("claims")
+        claims: dict[str, Any] = raw_claims if isinstance(raw_claims, dict) else {}
+        claim_name = self.claim or "person_id"
+        claim_val = claims.get(claim_name) or ident.get(claim_name)
+        if not claim_val:
+            raise ConnectionsConfigError(f"OIDC session missing {claim_name} claim")
+        return str(claim_val)
+
+    def _identity(self, ident: dict[str, Any]) -> Any:
+        from account_connections.people import Identity
+
+        sub = ident.get("subject") or ident.get("sub") or ""
+        return Identity(self.auth.config.issuer, str(sub))
+
+    def authorize(self, connection: Any, link: Any, _action: str) -> bool:
+        ident = self.auth.identity(connection)
+        if not isinstance(ident, dict):
+            return False
+        owner = getattr(getattr(link, "context", None), "owner", "")
+        return bool(owner and owner == self._person_id(ident))
+
+    def on_signed_in(self, link: Any, session_payload: dict[str, Any]) -> str:
+        ctx = getattr(link, "context", None)
+        owner = getattr(ctx, "owner", "")
+        attempt = str(getattr(ctx, "target", "") or "").strip()
+        if not owner or not attempt:
+            return "failed"
+        ok = self.backend.publish_session(
+            owner,
+            user_agent=str(session_payload.get("user_agent") or ""),
+            cookies=list(session_payload.get("cookies") or []),
+            provider_user_id=str(session_payload.get("provider_user_id") or "") or None,
+            account_hint=str(session_payload.get("account_hint") or "") or None,
+            expected_attempt=attempt,
+        )
+        return "connected" if ok else "failed"
+
+    def build_app(self) -> Any:
+        from starlette.applications import Starlette
+        from starlette.routing import Route
+
+        routes: list[Any] = [
+            Route("/", self._root, methods=["GET"]),
+            Route("/connections/", self._index, methods=["GET"]),
+            Route("/connections/start", self._start, methods=["POST"]),
+            Route("/connections/disconnect", self._disconnect, methods=["POST"]),
+            *self.auth.routes("/connections"),
+            *self.relay.routes("/connect"),
+        ]
+        app: Any = Starlette(routes=routes)
+        wrap = getattr(self.auth, "middleware", None)
+        return wrap(app) if callable(wrap) else app
+
+    async def _root(self, _request: Any) -> Any:
+        from starlette.responses import RedirectResponse
+
+        return RedirectResponse(url="/connections/", status_code=303)
+
+    async def _index(self, request: Any) -> Any:
+        from signin_window.connections import badge
+        from signin_window.connections import page as connection_page
+        from starlette.responses import HTMLResponse, RedirectResponse
+
+        ident = self.auth.identity(request)
+        if not isinstance(ident, dict):
+            return RedirectResponse(url="/connections/login", status_code=303)
+        person = self._person_id(ident)
+        self.backend.ensure_person(person, identity=self._identity(ident), label=ident.get("label"))
+        disconnected = self.backend.is_disconnected(person)
+        signed_in = self.backend.is_signed_in(person) and not disconnected
+        status_badge = badge("Connected", "ok") if signed_in else badge("Not connected", "neutral")
+        display = html.escape(self.config.display_name)
+        button_label = f"Reconnect {display}" if signed_in else f"Connect {display}"
+        body = (
+            f'<article><div class="card-head"><h2>{display} account</h2>{status_badge}</div>'
+            f'<div class="actions">'
+            f'<form method="post" action="/connections/start">'
+            f'<button type="submit">{button_label}</button></form>'
+        )
+        if signed_in:
+            body += (
+                '<form method="post" action="/connections/disconnect">'
+                '<button type="submit" class="secondary">Disconnect</button></form>'
+            )
+        body += (
+            '<form method="post" action="/connections/logout">'
+            '<button type="submit" class="secondary">Sign out</button></form>'
+            "</div></article>"
+        )
+        return HTMLResponse(
+            connection_page(
+                self.config.display_name,
+                body,
+                intro=self.config.intro_text,
+                login_url=self.path + "login",
+                suite=self.auth.suite(request),
+                identity=self.config.page_identity,
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _start(self, request: Any) -> Any:
+        from signin_window.relay import AttemptContext, LinkLimited
+        from starlette.concurrency import run_in_threadpool
+        from starlette.responses import HTMLResponse, RedirectResponse
+
+        ident = self.auth.identity(request)
+        if not isinstance(ident, dict):
+            return RedirectResponse(url="/connections/login", status_code=303)
+        if not self.auth.origin_ok(request):
+            return HTMLResponse("Invalid Origin", status_code=403)
+        stale = self.auth.require_fresh(
+            request,
+            max_age=300,
+            next="/connections/",
+            action=f"connect {self.config.display_name}",
+        )
+        if stale is not None:
+            return stale
+        person = self._person_id(ident)
+        self.backend.ensure_person(person, identity=self._identity(ident), label=ident.get("label"), explicit=True)
+        attempt = self.backend.begin_connect(person)
+        try:
+            link = await run_in_threadpool(
+                lambda: self.relay.create(
+                    person,
+                    context=AttemptContext(owner=person, requester=person, target=attempt),
+                )
+            )
+        except LinkLimited:
+            return HTMLResponse("Too many sign-in attempts; wait a few minutes and try again.", status_code=429)
+        return RedirectResponse(url=link.url, status_code=303)
+
+    async def _disconnect(self, request: Any) -> Any:
+        from starlette.responses import HTMLResponse, RedirectResponse
+
+        ident = self.auth.identity(request)
+        if not isinstance(ident, dict):
+            return RedirectResponse(url="/connections/login", status_code=303)
+        if not self.auth.origin_ok(request):
+            return HTMLResponse("Invalid Origin", status_code=403)
+        person = self._person_id(ident)
+        self.backend.disconnect(person)
+        return RedirectResponse(url="/connections/", status_code=303)
+
+
+def _host_allowed(host: str, allowed_hosts: tuple[str, ...]) -> bool:
+    if not allowed_hosts:
+        return True
+    clean = host.strip().lower()
+    if not clean:
+        return False
+    hostname = clean.split(":", 1)[0]
+    for pattern in allowed_hosts:
+        pat = pattern.strip().lower()
+        if pat.endswith(":*"):
+            if hostname == pat[:-2]:
+                return True
+        elif clean == pat or hostname == pat:
+            return True
+    return False
+
+
+class BrowserRoutes:
+    """ASGI middleware routing ``/``, ``/connections/*``, and ``/connect/*`` with ``Host`` header validation."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        connections: PersonalConnections,
+        allowed_hosts: tuple[str, ...] = (),
+    ) -> None:
+        self.app = app
+        self.connections = connections
+        self.browser_app = connections.build_app()
+        self.allowed_hosts = tuple(allowed_hosts)
+        prefix = connections.prefix
+        self._root = f"{prefix}/" if prefix else "/"
+        self._prefixes = (
+            f"{prefix}/connections",
+            f"{prefix}/connect",
+        )
+
+    def _matches(self, path: str) -> bool:
+        return path == self._root or any(path == p or path.startswith(p + "/") for p in self._prefixes)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") in ("http", "websocket") and self._matches(str(scope.get("path") or "")):
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in (scope.get("headers") or ())}
+            if not _host_allowed(headers.get("host", ""), self.allowed_hosts):
+                if scope.get("type") == "http":
+                    from starlette.responses import Response
+
+                    resp = Response("Misdirected Request", status_code=421)
+                    await resp(scope, receive, send)
+                return
+            await self.browser_app(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
