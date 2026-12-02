@@ -37,6 +37,11 @@ login = [
     "signin-window>=0.17.1,<0.18",
     "uvicorn>=0.30",
 ]
+login-base = [
+    "signin-window>=0.17.1,<0.18",
+    "uvicorn>=0.30",
+    "patchright==1.61.2",
+]
 
 [dependency-groups]
 dev = [

@@ -1,0 +1,134 @@
+name: Login Base Image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: login-base-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 0
+      - name: Check relevant paths
+        id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "push" ] || [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$BEFORE" "${{ github.sha }}" -- \
+            Dockerfile.login-base \
+            requirements-login-base.lock \
+            pyproject.toml \
+            uv.lock \
+            src/mcp_account_kit/login.py \
+            .github/workflows/login-base.yml | grep -q .; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  ci:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  image:
+    needs: [changes, ci]
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REG: ghcr.io/${{ github.repository_owner }}
+      IMAGE_NAME: mcp-login-base
+      SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Log in to GHCR
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Compute version
+        id: v
+        run: |
+          set -euo pipefail
+          BUILD_REF="sha-$(git rev-parse --short=12 HEAD)"
+          IMAGE_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref_type }}" = tag ]; then
+            V="${GITHUB_REF_NAME#v}"
+            [ "$V" = "$IMAGE_VERSION" ] || { echo "tag $GITHUB_REF_NAME != pyproject version $IMAGE_VERSION" >&2; exit 1; }
+            PROMOTE=true
+          else
+            V="$IMAGE_VERSION"
+            PROMOTE=false
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "build_ref=$BUILD_REF" >> "$GITHUB_OUTPUT"
+          echo "promote=$PROMOTE" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Build & push login-base candidate
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.login-base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.REG }}/${{ env.IMAGE_NAME }}:${{ steps.v.outputs.build_ref }}
+          build-args: |
+            VERSION=${{ steps.v.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.v.outputs.build_date }}
+            SOURCE_URL=${{ env.SOURCE_URL }}
+      - name: Smoke-test login-base image
+        env:
+          IMAGE: ${{ env.REG }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull -q "$IMAGE" >/dev/null
+          docker run --rm --network none --read-only --tmpfs /tmp "$IMAGE" python -c \
+            "from mcp_account_kit.login import chrome_policy_installed; assert chrome_policy_installed() is True, 'managed Chrome policy missing'"
+          docker run --rm --network none --read-only --tmpfs /tmp "$IMAGE" sh -ec '
+            browser-node --version
+            patchright --version
+            command -v Xvfb
+            command -v x11vnc
+            test -f /opt/novnc/vnc.html
+          '
+      - name: Promote verified digest on tag release
+        if: steps.v.outputs.promote == 'true'
+        env:
+          V: ${{ steps.v.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "$REG/$IMAGE_NAME:$V" "$REG/$IMAGE_NAME@$DIGEST"

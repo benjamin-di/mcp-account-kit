@@ -124,3 +124,19 @@ def test_serve_login_app_passes_direct_view_false(monkeypatch: pytest.MonkeyPatc
     )
     assert captured["direct_view"] is False
     assert captured["token"] == "t" * 32
+
+
+def test_dockerfile_login_base_hardening() -> None:
+    dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile.login-base"
+    text = dockerfile.read_text(encoding="utf-8")
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+    from_lines = [line for line in lines if line.startswith("FROM ")]
+    assert len(from_lines) == 3
+    for from_line in from_lines:
+        image_ref = from_line.split()[1]
+        assert "@sha256:" in image_ref, f"FROM line must be digest-pinned: {from_line}"
+
+    assert "python -m signin_window.browser install-policy" in text
+    assert "USER 1000:1000" in lines
+    assert 'ENTRYPOINT ["dumb-init", "--"]' in lines

@@ -17,6 +17,7 @@ Optional extras:
 
 - `mcp-account-kit[web]` — OIDC-guarded personal Connections UI and `BrowserRoutes` ASGI middleware (`signin-window[oidc]`, `account-connections`, `starlette`).
 - `mcp-account-kit[login]` — Managed-policy hosted browser sign-in app (`signin-window`, `uvicorn`).
+- `mcp-account-kit[login-base]` — Hosted browser sign-in runtime including pinned `patchright` (used to build `mcp-login-base`).
 
 ## Modules
 
@@ -71,6 +72,27 @@ session = LocalSession(
     person_id="user-1",
     session_key=b"\x00" * 32,
 )
+```
+
+## Hosted Login Base Image (`mcp-login-base`)
+
+`Dockerfile.login-base` publishes `ghcr.io/benjamin-di/mcp-login-base` with pinned Google Chrome, noVNC (`/opt/novnc`), `Xvfb`, `x11vnc`, `dumb-init`, `patchright`, `signin-window` (with managed Chrome policy pre-installed), and `mcp-account-kit` running as non-root `USER 1000:1000`.
+
+Downstream login services can build a thin `Dockerfile.login` on top:
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+FROM ghcr.io/benjamin-di/mcp-login-base:<version>@sha256:<digest>
+
+ENV EXAMPLE_LOGIN_NOVNC=/opt/novnc
+USER root
+WORKDIR /app
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+RUN --mount=type=cache,target=/root/.cache/uv \
+    UV_CACHE_DIR=/root/.cache/uv uv pip install --system --compile-bytecode --no-deps . && rm -rf /app/src
+USER 1000:1000
+CMD ["python", "-m", "example_login"]
 ```
 
 ## Development
