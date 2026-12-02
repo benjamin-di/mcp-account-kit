@@ -121,7 +121,12 @@ def test_subject_person_id_stable() -> None:
 
 def test_host_allowed_patterns() -> None:
     assert _host_allowed("example.com", ("example.com",))
+    assert not _host_allowed("example.com:8443", ("example.com",))
+    assert not _host_allowed("example.com:evil.org", ("example.com",))
     assert _host_allowed("example.com:8443", ("example.com:*",))
+    assert _host_allowed("[::1]:8080", ("[::1]:*",))
+    assert _host_allowed("[::1]:8080", ("[::1]:8080",))
+    assert not _host_allowed("[::1]:9999", ("[::1]:8080",))
     assert not _host_allowed("evil.example.org", ("example.com",))
     assert not _host_allowed("", ("example.com",))
     assert _host_allowed("anything.local", ())
@@ -197,3 +202,111 @@ def test_on_signed_in_and_configured_browser_auth_errors(tmp_path: Path) -> None
 
     with pytest.raises(ConnectionsConfigError, match="EXAMPLE_CONNECTIONS_ISSUER"):
         configured_browser_auth(_make_config(tmp_path), env={})
+
+
+def test_duplicate_host_header_rejected_421(tmp_path: Path) -> None:
+    import asyncio
+
+    backend = _FakeBackend()
+    conns = PersonalConnections(backend, _make_config(tmp_path), auth=_FakeAuth(ident=None))
+    inner = Starlette(routes=[Route("/health", lambda _r: PlainTextResponse("ok"))])
+    app = BrowserRoutes(inner, connections=conns, allowed_hosts=("example.com",))
+
+    statuses: list[int] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(int(message["status"]))
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/connections/",
+        "headers": [(b"host", b"evil.example"), (b"host", b"example.com")],
+    }
+    asyncio.run(app(scope, receive, send))
+    assert statuses == [421]
+
+
+def test_subpath_public_url_routes_and_missing_claim_fail_closed(tmp_path: Path) -> None:
+    backend = _FakeBackend()
+    cfg = PersonalConnectionsConfig(
+        service_name="example",
+        display_name="Example",
+        intro_text="Sign in to Example.",
+        env_prefix="EXAMPLE",
+        public_url="https://example.com/sub",
+        login_url="http://127.0.0.1:8080",
+        login_token="t" * 32,
+        state_dir=tmp_path,
+        subject_mode=False,
+    )
+    # Missing claim in authorize() -> False, and in HTTP handlers -> 403
+    missing_auth = _FakeAuth(ident={"sub": "user-3", "claims": {}})
+    conns_missing = PersonalConnections(backend, cfg, auth=missing_auth)
+    link = SimpleNamespace(context=SimpleNamespace(owner="alice", target="a1"))
+    assert conns_missing.authorize(object(), link, "view") is False
+    c_missing = TestClient(conns_missing.build_app(), base_url="http://example.com")
+    assert c_missing.get("/sub/connections/", follow_redirects=False).status_code == 403
+
+    # Valid claim on subpath works through BrowserRoutes
+    valid_auth = _FakeAuth(ident={"sub": "user-3", "claims": {"person_id": "alice"}})
+    conns = PersonalConnections(backend, cfg, auth=valid_auth)
+    inner = Starlette(routes=[Route("/health", lambda _r: PlainTextResponse("ok"))])
+    app = BrowserRoutes(inner, connections=conns, allowed_hosts=("example.com",))
+    client = TestClient(app, base_url="http://example.com")
+
+    root = client.get("/sub/", headers={"Host": "example.com"}, follow_redirects=False)
+    assert root.status_code == 303
+    assert root.headers["location"] == "/sub/connections/"
+
+    idx = client.get("/sub/connections/", headers={"Host": "example.com"})
+    assert idx.status_code == 200
+    assert 'action="/sub/connections/start"' in idx.text
+    assert 'action="/sub/connections/logout"' in idx.text
+
+    disc = client.post("/sub/connections/disconnect", headers={"Host": "example.com"}, follow_redirects=False)
+    assert disc.status_code == 303
+    assert disc.headers["location"] == "/sub/connections/"
+
+
+def test_configured_browser_auth_reads_env_account_claim(tmp_path: Path) -> None:
+    cfg = PersonalConnectionsConfig(
+        service_name="example",
+        display_name="Example",
+        intro_text="Sign in.",
+        env_prefix="EXAMPLE",
+        public_url="https://example.com/sub",
+        login_url="http://127.0.0.1:8080",
+        login_token="t" * 32,
+        state_dir=tmp_path,
+        subject_mode=False,
+    )
+    auth, claim = configured_browser_auth(
+        cfg,
+        env={
+            "EXAMPLE_CONNECTIONS_ISSUER": "https://id.example.com",
+            "EXAMPLE_CONNECTIONS_CLIENT_ID": "example-connections",
+            "EXAMPLE_CONNECTIONS_ACCOUNT_CLAIM": "custom_uid",
+        },
+    )
+    assert claim == "custom_uid"
+    assert auth.home == "/sub/connections/"
+
+
+def test_start_returns_require_fresh_response(tmp_path: Path) -> None:
+    from starlette.responses import HTMLResponse
+
+    class _StaleAuth(_FakeAuth):
+        def require_fresh(self, _request: Any, **_kwargs: Any) -> Any:
+            return HTMLResponse("Reauth required", status_code=403)
+
+    backend = _FakeBackend()
+    conns = PersonalConnections(backend, _make_config(tmp_path), auth=_StaleAuth(ident={"sub": "user-1"}))
+    client = TestClient(conns.build_app(), base_url="http://example.com")
+    resp = client.post("/connections/start", follow_redirects=False)
+    assert resp.status_code == 403
+    assert "Reauth required" in resp.text

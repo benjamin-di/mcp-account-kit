@@ -67,7 +67,7 @@ def read_private(path: Path, limit: int) -> bytes:
 def locked(lock_path: Path) -> Iterator[None]:
     """Exclusive file lock across processes and threads."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | BINARY, 0o600)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | NOFOLLOW | BINARY, 0o600)
     try:
         if os.name == "nt":  # pragma: no cover
             while True:

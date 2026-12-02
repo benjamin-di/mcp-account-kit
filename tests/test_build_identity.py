@@ -59,3 +59,19 @@ def test_embed_cli_and_validation(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="40- or 64-character"):
         embed_build_identity(target, service="example-mcp", version="0.2.0", source_revision="not-hex")
+
+
+def test_after_fork_rotates_instance_uuid_and_non_editable_missing_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mcp_account_kit.build_identity as bi
+
+    ident = BuildIdentity("example-mcp", "0.1.0", VALID_SHA)
+    before = log_context(ident)["instance"]
+    bi._after_fork()
+    after = log_context(ident)["instance"]
+    assert before != after
+
+    monkeypatch.setattr(bi, "_source_development", lambda _pkg: False)
+    with pytest.raises(ValueError, match="Missing embedded application build identity"):
+        load_build_identity("example-mcp", "0.1.0", tmp_path / "__init__.py")

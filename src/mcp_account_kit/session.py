@@ -96,6 +96,8 @@ class LocalSession:
             raise ValueError("aad_prefix must be non-empty")
         if not allowed_domains:
             raise ValueError("allowed_domains must not be empty")
+        if session_key is not None and len(session_key) != 32:
+            raise ValueError("session_key must be exactly 32 bytes (AES-256)")
         self.path = Path(path)
         self.person_id = person_id
         self._seal_magic = seal_magic
@@ -144,6 +146,47 @@ class LocalSession:
         ciphertext = AESGCM(self._key).encrypt(nonce, plaintext, self._aad())
         return self._seal_magic + nonce + ciphertext
 
+    def _read_unfiltered(self) -> SessionData | None:
+        fk = file_key(self.path)
+        if fk is None:
+            self._file_key = None
+            self._cached = None
+            return None
+        if fk == self._file_key and self._cached is not None:
+            return self._cached
+        try:
+            raw = read_private(self.path, self._max_bytes)
+        except FileNotFoundError:
+            self._file_key = None
+            self._cached = None
+            return None
+        except OSError as exc:
+            raise SessionError(f"session unreadable: {type(exc).__name__}") from exc
+        if len(raw) > self._max_bytes:
+            raise SessionError("session file exceeds maximum size")
+        data = self._decode(raw)
+        cookies = validate_cookies(data.get("cookies", []), allowed_domains=self._allowed_domains)
+        ua = str(data.get("user_agent") or DEFAULT_UA).strip() or DEFAULT_UA
+        try:
+            gen = int(data.get("generation") or 1)
+            saved_at = float(data.get("saved_at") or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise SessionError("session metadata has invalid numeric fields") from exc
+        uid = str(data["provider_user_id"]) if data.get("provider_user_id") else None
+        hint = str(data["account_hint"]) if data.get("account_hint") else None
+        sid = str(data.get("session_id") or f"legacy:{gen}:{saved_at}")
+        self._cached = SessionData(
+            generation=gen,
+            user_agent=ua,
+            cookies=cookies,
+            saved_at=saved_at,
+            account_hint=hint,
+            provider_user_id=uid,
+            session_id=sid,
+        )
+        self._file_key = fk
+        return self._cached
+
     def load(self) -> SessionData | None:
         """Load the current session, or ``None`` if absent or disconnected."""
         with self._lock:
@@ -151,42 +194,7 @@ class LocalSession:
                 self._file_key = None
                 self._cached = None
                 return None
-            fk = file_key(self.path)
-            if fk is None:
-                self._file_key = None
-                self._cached = None
-                return None
-            if fk == self._file_key and self._cached is not None:
-                return self._cached
-            try:
-                raw = read_private(self.path, self._max_bytes)
-            except FileNotFoundError:
-                self._file_key = None
-                self._cached = None
-                return None
-            except OSError as exc:
-                raise SessionError(f"session unreadable: {type(exc).__name__}") from exc
-            if len(raw) > self._max_bytes:
-                raise SessionError("session file exceeds maximum size")
-            data = self._decode(raw)
-            cookies = validate_cookies(data.get("cookies", []), allowed_domains=self._allowed_domains)
-            ua = str(data.get("user_agent") or DEFAULT_UA).strip() or DEFAULT_UA
-            gen = int(data.get("generation") or 1)
-            saved_at = float(data.get("saved_at") or 0.0)
-            uid = str(data["provider_user_id"]) if data.get("provider_user_id") else None
-            hint = str(data["account_hint"]) if data.get("account_hint") else None
-            sid = str(data.get("session_id") or f"legacy:{gen}:{saved_at}")
-            self._cached = SessionData(
-                generation=gen,
-                user_agent=ua,
-                cookies=cookies,
-                saved_at=saved_at,
-                account_hint=hint,
-                provider_user_id=uid,
-                session_id=sid,
-            )
-            self._file_key = fk
-            return self._cached
+            return self._read_unfiltered()
 
     def save(
         self,
@@ -203,7 +211,7 @@ class LocalSession:
         with self._lock, locked(self._lock_path):
             existing: SessionData | None = None
             try:
-                existing = self.load()
+                existing = self._read_unfiltered()
             except SessionError:
                 existing = None
             gen = (existing.generation + 1) if existing else 1

@@ -90,3 +90,37 @@ def test_serve_login_app_refuses_short_token() -> None:
         serve_login_app(config, env={"EXAMPLE_LOGIN_TOKEN": "too-short"}, diagnostic_fn=messages.append)
     assert exc_info.value.code == 1
     assert any("EXAMPLE_LOGIN_TOKEN" in m for m in messages)
+
+
+def test_serve_login_app_passes_direct_view_false(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_build_app(windows: Any, **kwargs: Any) -> object:
+        captured["windows"] = windows
+        captured.update(kwargs)
+        return object()
+
+    def fake_uvicorn_run(app: Any, **kwargs: Any) -> None:
+        captured["uvicorn_app"] = app
+        captured["uvicorn_kwargs"] = kwargs
+
+    import signin_window.service as sw_service
+    import uvicorn
+
+    monkeypatch.setattr(sw_service, "build_app", fake_build_app)
+    monkeypatch.setattr(uvicorn, "run", fake_uvicorn_run)
+    monkeypatch.setattr("mcp_account_kit.login.chrome_policy_installed", lambda _dirs: True)
+
+    async def fake_sign_in(**_kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    config = LoginServiceConfig(service_name="example", env_prefix="EXAMPLE", sign_in_fn=fake_sign_in)
+    serve_login_app(
+        config,
+        env={
+            "EXAMPLE_LOGIN_TOKEN": "t" * 32,
+            "EXAMPLE_LOGIN_NOVNC": str(tmp_path),
+        },
+    )
+    assert captured["direct_view"] is False
+    assert captured["token"] == "t" * 32

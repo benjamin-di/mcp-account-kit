@@ -74,7 +74,7 @@ class PersonalConnectionsConfig:
     client_id: str = ""
     required_group: str = ""
     subject_mode: bool = False
-    account_claim: str = "person_id"
+    account_claim: str = ""
     page_identity: Any = None
     cookie_name: str = ""
 
@@ -192,7 +192,12 @@ class PersonalConnections:
         if not isinstance(ident, dict):
             return False
         owner = getattr(getattr(link, "context", None), "owner", "")
-        return bool(owner and owner == self._person_id(ident))
+        if not owner:
+            return False
+        try:
+            return owner == self._person_id(ident)
+        except ConnectionsConfigError:
+            return False
 
     def on_signed_in(self, link: Any, session_payload: dict[str, Any]) -> str:
         ctx = getattr(link, "context", None)
@@ -214,13 +219,16 @@ class PersonalConnections:
         from starlette.applications import Starlette
         from starlette.routing import Route
 
+        root_path = f"{self.prefix}/" if self.prefix else "/"
+        conn_prefix = f"{self.prefix}/connections"
+        connect_prefix = f"{self.prefix}/connect"
         routes: list[Any] = [
-            Route("/", self._root, methods=["GET"]),
-            Route("/connections/", self._index, methods=["GET"]),
-            Route("/connections/start", self._start, methods=["POST"]),
-            Route("/connections/disconnect", self._disconnect, methods=["POST"]),
-            *self.auth.routes("/connections"),
-            *self.relay.routes("/connect"),
+            Route(root_path, self._root, methods=["GET"]),
+            Route(f"{conn_prefix}/", self._index, methods=["GET"]),
+            Route(f"{conn_prefix}/start", self._start, methods=["POST"]),
+            Route(f"{conn_prefix}/disconnect", self._disconnect, methods=["POST"]),
+            *self.auth.routes(conn_prefix),
+            *self.relay.routes(connect_prefix),
         ]
         app: Any = Starlette(routes=routes)
         wrap = getattr(self.auth, "middleware", None)
@@ -229,7 +237,7 @@ class PersonalConnections:
     async def _root(self, _request: Any) -> Any:
         from starlette.responses import RedirectResponse
 
-        return RedirectResponse(url="/connections/", status_code=303)
+        return RedirectResponse(url=self.path, status_code=303)
 
     async def _index(self, request: Any) -> Any:
         from signin_window.connections import badge
@@ -238,27 +246,31 @@ class PersonalConnections:
 
         ident = self.auth.identity(request)
         if not isinstance(ident, dict):
-            return RedirectResponse(url="/connections/login", status_code=303)
-        person = self._person_id(ident)
+            return RedirectResponse(url=f"{self.path}login", status_code=303)
+        try:
+            person = self._person_id(ident)
+        except ConnectionsConfigError:
+            return HTMLResponse("Forbidden", status_code=403)
         self.backend.ensure_person(person, identity=self._identity(ident), label=ident.get("label"))
         disconnected = self.backend.is_disconnected(person)
         signed_in = self.backend.is_signed_in(person) and not disconnected
         status_badge = badge("Connected", "ok") if signed_in else badge("Not connected", "neutral")
         display = html.escape(self.config.display_name)
         button_label = f"Reconnect {display}" if signed_in else f"Connect {display}"
+        safe_path = html.escape(self.path, quote=True)
         body = (
             f'<article><div class="card-head"><h2>{display} account</h2>{status_badge}</div>'
             f'<div class="actions">'
-            f'<form method="post" action="/connections/start">'
+            f'<form method="post" action="{safe_path}start">'
             f'<button type="submit">{button_label}</button></form>'
         )
         if signed_in:
             body += (
-                '<form method="post" action="/connections/disconnect">'
+                f'<form method="post" action="{safe_path}disconnect">'
                 '<button type="submit" class="secondary">Disconnect</button></form>'
             )
         body += (
-            '<form method="post" action="/connections/logout">'
+            f'<form method="post" action="{safe_path}logout">'
             '<button type="submit" class="secondary">Sign out</button></form>'
             "</div></article>"
         )
@@ -267,7 +279,7 @@ class PersonalConnections:
                 self.config.display_name,
                 body,
                 intro=self.config.intro_text,
-                login_url=self.path + "login",
+                login_url=f"{self.path}login",
                 suite=self.auth.suite(request),
                 identity=self.config.page_identity,
             ),
@@ -281,18 +293,21 @@ class PersonalConnections:
 
         ident = self.auth.identity(request)
         if not isinstance(ident, dict):
-            return RedirectResponse(url="/connections/login", status_code=303)
+            return RedirectResponse(url=f"{self.path}login", status_code=303)
         if not self.auth.origin_ok(request):
             return HTMLResponse("Invalid Origin", status_code=403)
         stale = self.auth.require_fresh(
             request,
             max_age=300,
-            next="/connections/",
+            next=self.path,
             action=f"connect {self.config.display_name}",
         )
         if stale is not None:
             return stale
-        person = self._person_id(ident)
+        try:
+            person = self._person_id(ident)
+        except ConnectionsConfigError:
+            return HTMLResponse("Forbidden", status_code=403)
         self.backend.ensure_person(person, identity=self._identity(ident), label=ident.get("label"), explicit=True)
         attempt = self.backend.begin_connect(person)
         try:
@@ -311,27 +326,57 @@ class PersonalConnections:
 
         ident = self.auth.identity(request)
         if not isinstance(ident, dict):
-            return RedirectResponse(url="/connections/login", status_code=303)
+            return RedirectResponse(url=f"{self.path}login", status_code=303)
         if not self.auth.origin_ok(request):
             return HTMLResponse("Invalid Origin", status_code=403)
-        person = self._person_id(ident)
+        try:
+            person = self._person_id(ident)
+        except ConnectionsConfigError:
+            return HTMLResponse("Forbidden", status_code=403)
         self.backend.disconnect(person)
-        return RedirectResponse(url="/connections/", status_code=303)
+        return RedirectResponse(url=self.path, status_code=303)
+
+
+def _split_host_header(host: str) -> tuple[str, str | None] | None:
+    clean = host.strip().lower()
+    if not clean or any(ch.isspace() for ch in clean):
+        return None
+    if clean.startswith("["):
+        end = clean.find("]")
+        if end < 2:
+            return None
+        hostname = clean[: end + 1]
+        rest = clean[end + 1 :]
+        if not rest:
+            return hostname, None
+        if not rest.startswith(":"):
+            return None
+        port = rest[1:]
+        return (hostname, port) if port.isdigit() else None
+    if ":" not in clean:
+        return clean, None
+    hostname, port = clean.split(":", 1)
+    if not hostname or not port.isdigit():
+        return None
+    return hostname, port
 
 
 def _host_allowed(host: str, allowed_hosts: tuple[str, ...]) -> bool:
     if not allowed_hosts:
         return True
-    clean = host.strip().lower()
-    if not clean:
+    parsed = _split_host_header(host)
+    if parsed is None:
         return False
-    hostname = clean.split(":", 1)[0]
+    hostname, port = parsed
+    clean = f"{hostname}:{port}" if port is not None else hostname
     for pattern in allowed_hosts:
         pat = pattern.strip().lower()
+        if not pat:
+            continue
         if pat.endswith(":*"):
             if hostname == pat[:-2]:
                 return True
-        elif clean == pat or hostname == pat:
+        elif clean == pat:
             return True
     return False
 
@@ -362,14 +407,19 @@ class BrowserRoutes:
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") in ("http", "websocket") and self._matches(str(scope.get("path") or "")):
-            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in (scope.get("headers") or ())}
-            if not _host_allowed(headers.get("host", ""), self.allowed_hosts):
-                if scope.get("type") == "http":
-                    from starlette.responses import Response
+            if self.allowed_hosts:
+                hosts = [
+                    v.decode("latin-1")
+                    for k, v in (scope.get("headers") or ())
+                    if k.decode("latin-1").lower() == "host"
+                ]
+                if len(hosts) != 1 or not _host_allowed(hosts[0], self.allowed_hosts):
+                    if scope.get("type") == "http":
+                        from starlette.responses import Response
 
-                    resp = Response("Misdirected Request", status_code=421)
-                    await resp(scope, receive, send)
-                return
+                        resp = Response("Misdirected Request", status_code=421)
+                        await resp(scope, receive, send)
+                    return
             await self.browser_app(scope, receive, send)
             return
         await self.app(scope, receive, send)

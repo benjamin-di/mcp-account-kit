@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .fsio import atomic_write_json, file_key, locked
+from .fsio import atomic_write_json, file_key, locked, read_private
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +71,8 @@ class StateStore:
 
     def _load(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = read_private(self.path, 256 * 1024)
+            data = json.loads(raw.decode("utf-8"))
             if isinstance(data, dict):
                 errors = data.get("errors")
                 data["errors"] = {

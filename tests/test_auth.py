@@ -26,11 +26,11 @@ def test_require_bearer_missing_raises() -> None:
 
 
 def test_require_bearer_short_token_raises() -> None:
-    with pytest.raises(AuthConfigError, match="at least 16 characters"):
-        require_bearer({"MCP_BEARER_TOKEN": "too-short"})
-
     with pytest.raises(AuthConfigError, match="at least 32 characters"):
-        require_bearer({"MCP_BEARER_TOKEN": "a" * 31}, min_length=32)
+        require_bearer({"MCP_BEARER_TOKEN": "a" * 31})
+
+    with pytest.raises(AuthConfigError, match="at least 16 characters"):
+        require_bearer({"MCP_BEARER_TOKEN": "too-short"}, min_length=16)
 
 
 def test_require_bearer_rotated_tokens_all_accepted() -> None:

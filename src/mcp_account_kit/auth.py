@@ -41,7 +41,7 @@ def require_bearer(
     env: Mapping[str, str] | None = None,
     *,
     env_var: str = "MCP_BEARER_TOKEN",
-    min_length: int = 16,
+    min_length: int = 32,
 ) -> Any:
     """Validate bearer tokens and return a FastMCP ``StaticTokenVerifier`` or raise ``AuthConfigError``."""
     tokens = bearer_tokens(env, env_var=env_var)

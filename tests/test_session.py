@@ -120,3 +120,60 @@ def test_disconnect_barrier_hides_session(tmp_path: Path) -> None:
     disconnected[0] = True
     assert store.load() is None
     assert store.cookie_dict() == {}
+    # Re-saving while disconnected still preserves monotonic generation (> 1)
+    assert store.save(user_agent="UA2", cookies=_good_cookies()) == 2
+
+
+def test_session_key_length_tamper_and_symlink_guards(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="32 bytes"):
+        LocalSession(
+            tmp_path / "bad.bin",
+            seal_magic=b"EXMP1",
+            aad_prefix="example-mcp:session",
+            allowed_domains=("example.com",),
+            session_key=b"short-16-byte-ky",
+        )
+
+    key = b"k" * 32
+    path = tmp_path / "tamper.bin"
+    store = LocalSession(
+        path,
+        seal_magic=b"EXMP1",
+        aad_prefix="example-mcp:session",
+        allowed_domains=("example.com",),
+        person_id="person-a",
+        session_key=key,
+    )
+    store.save(user_agent="UA", cookies=_good_cookies())
+    raw = bytearray(path.read_bytes())
+    raw[-1] ^= 0xFF
+    path.write_bytes(bytes(raw))
+    store._file_key = None
+    with pytest.raises(SessionError, match="decryption failed"):
+        store.load()
+
+    # Symlink refusal
+    target = tmp_path / "real.json"
+    target.write_text('{"cookies": []}', encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(target)
+    sym_store = LocalSession(
+        link,
+        seal_magic=b"EXMP1",
+        aad_prefix="example-mcp:session",
+        allowed_domains=("example.com",),
+    )
+    with pytest.raises(SessionError, match="unreadable"):
+        sym_store.load()
+
+    # Corrupt numeric metadata raises SessionError, not ValueError
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text('{"cookies": [], "generation": "nan"}', encoding="utf-8")
+    corrupt_store = LocalSession(
+        corrupt,
+        seal_magic=b"EXMP1",
+        aad_prefix="example-mcp:session",
+        allowed_domains=("example.com",),
+    )
+    with pytest.raises(SessionError, match="invalid numeric fields"):
+        corrupt_store.load()
