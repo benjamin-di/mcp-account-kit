@@ -429,6 +429,8 @@ class BrowserRoutes:
 
                         resp = Response("Misdirected Request", status_code=421)
                         await resp(scope, receive, send)
+                    elif scope.get("type") == "websocket":
+                        await send({"type": "websocket.close", "code": 1008})
                     return
             await self.browser_app(scope, receive, send)
             return

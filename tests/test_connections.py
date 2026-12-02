@@ -10,6 +10,7 @@ from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from mcp_account_kit.connections import (
     BrowserRoutes,
@@ -143,6 +144,13 @@ def test_browser_routes_host_validation_and_unauthenticated_redirect(tmp_path: P
     # Bad Host -> 421 Misdirected Request
     bad = client.get("/connections/", headers={"Host": "evil.example.org"}, follow_redirects=False)
     assert bad.status_code == 421
+
+    # Bad Host on WebSocket -> immediate 1008 policy violation close (never hangs)
+    with pytest.raises(WebSocketDisconnect) as ws_exc, client.websocket_connect(
+        "/connections/ws", headers={"Host": "evil.example.org"}
+    ):
+        pass
+    assert ws_exc.value.code == 1008
 
     # Root redirects to /connections/
     root = client.get("/", headers={"Host": "example.com"}, follow_redirects=False)
