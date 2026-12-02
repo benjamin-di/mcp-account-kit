@@ -148,11 +148,20 @@ def test_browser_routes_host_validation_and_unauthenticated_redirect(tmp_path: P
     root = client.get("/", headers={"Host": "example.com"}, follow_redirects=False)
     assert root.status_code == 303
     assert root.headers["location"] == "/connections/"
+    assert root.headers["cache-control"] == "no-store"
+
+    # Bare /connections returns relative 303 (never 307 http:// downgrade) with Cache-Control: no-store
+    bare = client.get("/connections", headers={"Host": "example.com"}, follow_redirects=False)
+    assert bare.status_code == 303
+    assert bare.headers["location"] == "/connections/"
+    assert "http://" not in bare.headers["location"]
+    assert bare.headers["cache-control"] == "no-store"
 
     # Unauthenticated /connections/ redirects 303 to /connections/login
     idx = client.get("/connections/", headers={"Host": "example.com"}, follow_redirects=False)
     assert idx.status_code == 303
     assert idx.headers["location"] == "/connections/login"
+    assert idx.headers["cache-control"] == "no-store"
 
     # Non-browser route passes through to inner app
     health = client.get("/health", headers={"Host": "other.local"})
@@ -182,6 +191,8 @@ def test_authenticated_index_origin_check_and_disconnect(tmp_path: Path) -> None
 
     disc = c_good.post("/connections/disconnect", follow_redirects=False)
     assert disc.status_code == 303
+    assert disc.headers["location"] == "/connections/"
+    assert disc.headers["cache-control"] == "no-store"
     assert backend.is_disconnected(person) is True
 
 
@@ -310,3 +321,68 @@ def test_start_returns_require_fresh_response(tmp_path: Path) -> None:
     resp = client.post("/connections/start", follow_redirects=False)
     assert resp.status_code == 403
     assert "Reauth required" in resp.text
+
+
+def test_expired_session_post_invokes_auth_refused_and_never_redirects(tmp_path: Path) -> None:
+    from starlette.responses import HTMLResponse
+
+    refused_calls: list[str] = []
+
+    class _RefusingAuth(_FakeAuth):
+        def refused(self, request: Any) -> Any:
+            refused_calls.append(str(request.url.path))
+            return HTMLResponse("Session expired", status_code=403)
+
+    backend = _FakeBackend()
+    conns = PersonalConnections(backend, _make_config(tmp_path), auth=_RefusingAuth(ident=None))
+    client = TestClient(conns.build_app(), base_url="http://example.com")
+
+    start_resp = client.post("/connections/start", follow_redirects=False)
+    assert start_resp.status_code == 403
+    assert "Session expired" in start_resp.text
+
+    disc_resp = client.post("/connections/disconnect", follow_redirects=False)
+    assert disc_resp.status_code == 403
+    assert "Session expired" in disc_resp.text
+
+    assert refused_calls == ["/connections/start", "/connections/disconnect"]
+
+    # Auth without refused() falls back to 403 Forbidden (never 303)
+    fallback_conns = PersonalConnections(backend, _make_config(tmp_path), auth=_FakeAuth(ident=None))
+    c_fallback = TestClient(fallback_conns.build_app(), base_url="http://example.com")
+    assert c_fallback.post("/connections/start", follow_redirects=False).status_code == 403
+    assert c_fallback.post("/connections/disconnect", follow_redirects=False).status_code == 403
+
+
+def test_start_redirect_has_no_store_and_relay_page_text_wired(tmp_path: Path) -> None:
+    from signin_window.page import PageIdentity
+
+    identity = PageIdentity(service="example", version="1.0.0", source_revision="abc1234")
+    cfg = PersonalConnectionsConfig(
+        service_name="example",
+        display_name="Example",
+        intro_text="Sign in.",
+        env_prefix="EXAMPLE",
+        public_url="https://example.com/sub",
+        login_url="http://127.0.0.1:8080",
+        login_token="t" * 32,
+        state_dir=tmp_path,
+        subject_mode=True,
+        page_identity=identity,
+    )
+    backend = _FakeBackend()
+    conns = PersonalConnections(backend, cfg, auth=_FakeAuth(ident={"sub": "user-1"}))
+    assert conns.relay.text.identity is identity
+    assert conns.relay.text.return_url == "/sub/connections/"
+
+    conns.relay.create = lambda _person, **_kwargs: SimpleNamespace(url="https://example.com/sub/connect/tok")
+    client = TestClient(conns.build_app(), base_url="http://example.com")
+    bare = client.get("/sub/connections", follow_redirects=False)
+    assert bare.status_code == 303
+    assert bare.headers["location"] == "/sub/connections/"
+    assert bare.headers["cache-control"] == "no-store"
+
+    start = client.post("/sub/connections/start", follow_redirects=False)
+    assert start.status_code == 303
+    assert start.headers["location"] == "https://example.com/sub/connect/tok"
+    assert start.headers["cache-control"] == "no-store"

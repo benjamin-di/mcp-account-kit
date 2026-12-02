@@ -164,7 +164,12 @@ class PersonalConnections:
             config.public_url.rstrip("/") + "/connect",
             authorize=self.authorize,
             on_signed_in=self.on_signed_in,
-            text=PageText(service=config.display_name, reconnect=True),
+            text=PageText(
+                service=config.display_name,
+                reconnect=True,
+                identity=config.page_identity,
+                return_url=self.path,
+            ),
         )
 
     def _person_id(self, ident: dict[str, Any]) -> str:
@@ -224,6 +229,7 @@ class PersonalConnections:
         connect_prefix = f"{self.prefix}/connect"
         routes: list[Any] = [
             Route(root_path, self._root, methods=["GET"]),
+            Route(conn_prefix, self._root, methods=["GET"]),
             Route(f"{conn_prefix}/", self._index, methods=["GET"]),
             Route(f"{conn_prefix}/start", self._start, methods=["POST"]),
             Route(f"{conn_prefix}/disconnect", self._disconnect, methods=["POST"]),
@@ -234,10 +240,18 @@ class PersonalConnections:
         wrap = getattr(self.auth, "middleware", None)
         return wrap(app) if callable(wrap) else app
 
+    def _refused(self, request: Any) -> Any:
+        refused = getattr(self.auth, "refused", None)
+        if callable(refused):
+            return refused(request)
+        from starlette.responses import HTMLResponse
+
+        return HTMLResponse("Forbidden", status_code=403)
+
     async def _root(self, _request: Any) -> Any:
         from starlette.responses import RedirectResponse
 
-        return RedirectResponse(url=self.path, status_code=303)
+        return RedirectResponse(url=self.path, status_code=303, headers={"Cache-Control": "no-store"})
 
     async def _index(self, request: Any) -> Any:
         from signin_window.connections import badge
@@ -246,7 +260,7 @@ class PersonalConnections:
 
         ident = self.auth.identity(request)
         if not isinstance(ident, dict):
-            return RedirectResponse(url=f"{self.path}login", status_code=303)
+            return RedirectResponse(url=f"{self.path}login", status_code=303, headers={"Cache-Control": "no-store"})
         try:
             person = self._person_id(ident)
         except ConnectionsConfigError:
@@ -292,10 +306,8 @@ class PersonalConnections:
         from starlette.responses import HTMLResponse, RedirectResponse
 
         ident = self.auth.identity(request)
-        if not isinstance(ident, dict):
-            return RedirectResponse(url=f"{self.path}login", status_code=303)
-        if not self.auth.origin_ok(request):
-            return HTMLResponse("Invalid Origin", status_code=403)
+        if not isinstance(ident, dict) or not self.auth.origin_ok(request):
+            return self._refused(request)
         stale = self.auth.require_fresh(
             request,
             max_age=300,
@@ -319,22 +331,20 @@ class PersonalConnections:
             )
         except LinkLimited:
             return HTMLResponse("Too many sign-in attempts; wait a few minutes and try again.", status_code=429)
-        return RedirectResponse(url=link.url, status_code=303)
+        return RedirectResponse(url=link.url, status_code=303, headers={"Cache-Control": "no-store"})
 
     async def _disconnect(self, request: Any) -> Any:
         from starlette.responses import HTMLResponse, RedirectResponse
 
         ident = self.auth.identity(request)
-        if not isinstance(ident, dict):
-            return RedirectResponse(url=f"{self.path}login", status_code=303)
-        if not self.auth.origin_ok(request):
-            return HTMLResponse("Invalid Origin", status_code=403)
+        if not isinstance(ident, dict) or not self.auth.origin_ok(request):
+            return self._refused(request)
         try:
             person = self._person_id(ident)
         except ConnectionsConfigError:
             return HTMLResponse("Forbidden", status_code=403)
         self.backend.disconnect(person)
-        return RedirectResponse(url=self.path, status_code=303)
+        return RedirectResponse(url=self.path, status_code=303, headers={"Cache-Control": "no-store"})
 
 
 def _split_host_header(host: str) -> tuple[str, str | None] | None:

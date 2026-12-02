@@ -52,6 +52,7 @@ RUN curl --fail --silent --show-error --location \
       "noVNC-${NOVNC_VERSION}/app" "noVNC-${NOVNC_VERSION}/core" "noVNC-${NOVNC_VERSION}/vendor" \
       "noVNC-${NOVNC_VERSION}/vnc.html" \
  && rm /tmp/novnc.tar.gz
+ENV MCP_LOGIN_NOVNC=/opt/novnc
 
 COPY requirements-login-base.lock /tmp/requirements-login-base.lock
 RUN --mount=type=cache,target=/root/.cache/uv \

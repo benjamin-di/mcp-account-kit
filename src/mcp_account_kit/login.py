@@ -104,7 +104,9 @@ def serve_login_app(
             xvfb=source.get(f"{prefix}_LOGIN_XVFB") or "Xvfb",
             x11vnc=source.get(f"{prefix}_LOGIN_X11VNC") or "x11vnc",
         )
-        novnc = Path(source.get(f"{prefix}_LOGIN_NOVNC") or "/usr/share/novnc")
+        novnc = Path(source.get(f"{prefix}_LOGIN_NOVNC") or source.get("MCP_LOGIN_NOVNC") or "/opt/novnc")
+        if not (novnc / "vnc.html").is_file():
+            _fail(f"noVNC assets not found at {novnc} (missing vnc.html)")
         app = build_app(windows, token=token, novnc_dir=novnc, direct_view=False)
         uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning", log_config=None)  # noqa: S104
     except (ValueError, OSError, OverflowError) as error:
