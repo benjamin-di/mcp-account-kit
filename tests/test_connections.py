@@ -146,8 +146,9 @@ def test_browser_routes_host_validation_and_unauthenticated_redirect(tmp_path: P
     assert bad.status_code == 421
 
     # Bad Host on WebSocket -> immediate 1008 policy violation close (never hangs)
-    with pytest.raises(WebSocketDisconnect) as ws_exc, client.websocket_connect(
-        "/connections/ws", headers={"Host": "evil.example.org"}
+    with (
+        pytest.raises(WebSocketDisconnect) as ws_exc,
+        client.websocket_connect("/connections/ws", headers={"Host": "evil.example.org"}),
     ):
         pass
     assert ws_exc.value.code == 1008
