@@ -32,6 +32,13 @@ _NONCE = 12
 _TAG = 16
 
 
+def _finite(value: int | float) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 class CredentialError(Exception):
     """Stored credential is unreadable, invalid, tampered, or cannot be written safely."""
 
@@ -109,7 +116,7 @@ class CredentialStore:
                 or not isinstance(subject, str)
                 or not isinstance(saved_at, int | float)
                 or isinstance(saved_at, bool)
-                or not math.isfinite(saved_at)
+                or not _finite(saved_at)
             ):
                 raise CredentialError("credential payload has invalid fields")
             return StoredCredential(secret=secret, subject=subject, saved_at=float(saved_at))

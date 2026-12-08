@@ -171,7 +171,7 @@ def test_seal_magic_is_bound_into_aad(tmp_path: Path) -> None:
         CredentialStore(path, key=KEY, aad_prefix=aad_prefix).load()
 
 
-@pytest.mark.parametrize("saved_at", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("saved_at", ["NaN", "Infinity", "-Infinity", "9" * 400])
 def test_non_finite_saved_at_rejected(tmp_path: Path, saved_at: str) -> None:
     path = tmp_path / "credential.json"
     path.write_text(f'{{"secret": "s", "subject": "a", "saved_at": {saved_at}}}')

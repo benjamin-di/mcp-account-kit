@@ -463,6 +463,9 @@ class _Part:
     data: bytearray = field(default_factory=bytearray)
 
 
+_CREDENTIAL_FIELDS = frozenset({"credential_file", "credential_text"})
+
+
 class _CredentialParts:
     """``python-multipart`` callbacks that keep every part in memory (never a temporary file).
 
@@ -474,6 +477,7 @@ class _CredentialParts:
         self._header_name = b""
         self._header_value = b""
         self._disposition = b""
+        self.ended = False
 
     def callbacks(self) -> Any:
         return {
@@ -483,7 +487,11 @@ class _CredentialParts:
             "on_header_end": self._header_end,
             "on_headers_finished": self._headers_finished,
             "on_part_data": self._part_data,
+            "on_end": self._end,
         }
+
+    def _end(self) -> None:
+        self.ended = True
 
     def _part_begin(self) -> None:
         self._disposition = b""
@@ -502,11 +510,13 @@ class _CredentialParts:
     def _headers_finished(self) -> None:
         from python_multipart.multipart import parse_options_header
 
-        _kind, options = parse_options_header(self._disposition)
+        kind, options = parse_options_header(self._disposition)
         try:
             name = options[b"name"].decode("utf-8")
         except (KeyError, UnicodeDecodeError):
             raise _SubmitRejected(400, _UNREADABLE) from None
+        if kind != b"form-data" or name not in _CREDENTIAL_FIELDS:
+            raise _SubmitRejected(400, _UNREADABLE)
         is_file = b"filename" in options
         if not name or len(self.parts) >= _MAX_PARTS or (is_file and any(p.is_file for p in self.parts)):
             raise _SubmitRejected(400, _UNREADABLE)
@@ -636,9 +646,10 @@ class CredentialConnections(_OwnerConnections[CredentialConnectionsBackend]):
         limit = max_bytes + _FORM_OVERHEAD
         declared = request.headers.getlist("content-length")
         if declared:
-            if len(declared) != 1 or not declared[0].isdigit():
+            value = declared[0]
+            if len(declared) != 1 or not value or not (value.isascii() and value.isdigit()):
                 raise _SubmitRejected(400, _UNREADABLE)
-            if int(declared[0]) > limit:
+            if len(value) > 18 or int(value) > limit:
                 raise too_large
         collected = _CredentialParts()
         parser = MultipartParser(boundary, collected.callbacks())
@@ -652,6 +663,8 @@ class CredentialConnections(_OwnerConnections[CredentialConnectionsBackend]):
             parser.finalize()
         except FormParserError:
             raise _SubmitRejected(400, _UNREADABLE) from None
+        if not collected.ended:
+            raise _SubmitRejected(400, _UNREADABLE)
         by_name: dict[str, list[_Part]] = {}
         for part in collected.parts:
             by_name.setdefault(part.name, []).append(part)

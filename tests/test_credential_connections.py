@@ -561,7 +561,11 @@ def test_malformed_multipart_and_missing_boundary_rejected(tmp_path: Path) -> No
     assert h.backend.calls == [] and h.backend.attempts == {}
 
 
-def test_invalid_content_length_rejected(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("declared", "status"),
+    [(b"not-a-number", 400), (b"\xb2", 400), (b"9" * 5000, 413)],
+)
+def test_invalid_content_length_rejected(tmp_path: Path, declared: bytes, status: int) -> None:
     h = _harness(tmp_path)
     sid = h.sign_in()
     body, headers = _multipart([("credential_text", MATERIAL.encode(), None)])
@@ -581,7 +585,7 @@ def test_invalid_content_length_rejected(tmp_path: Path) -> None:
     raw_headers += [
         (b"host", b"example.test"),
         (b"cookie", f"{h.auth.cookie}={sid}".encode()),
-        (b"content-length", b"not-a-number"),
+        (b"content-length", declared),
     ]
     scope = {
         "type": "http",
@@ -598,7 +602,7 @@ def test_invalid_content_length_rejected(tmp_path: Path) -> None:
         "headers": raw_headers,
     }
     asyncio.run(h.client.app(scope, receive, send))
-    assert statuses == [400]
+    assert statuses == [status]
     assert b"synthetic-token" not in b"".join(chunks)
     assert h.backend.calls == [] and h.backend.attempts == {}
 
@@ -678,3 +682,39 @@ def test_browser_routes_wrap_credential_connections(tmp_path: Path) -> None:
     assert ok.headers["cache-control"] == "no-store"
     assert backend.calls == [(h.person, MATERIAL, backend.attempts[h.person])]
     assert client.get("/health").text == "ok"
+
+
+def test_truncated_multipart_body_rejected(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    body, headers = _multipart([("credential_text", MATERIAL.encode(), None)])
+    truncated = body[: body.index(MATERIAL.encode()) + len(MATERIAL) // 2]
+    response = h.client.post("/connections/submit", content=truncated, headers=headers, follow_redirects=False)
+    assert response.status_code == 400
+    assert h.backend.calls == []
+    _assert_nothing_stored(h)
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [("unexpected", b"x", None), ("credential_text", MATERIAL.encode(), None)],
+        [("credential_text", MATERIAL.encode(), None), ("unexpected", b"x", "a.txt")],
+    ],
+)
+def test_unknown_parts_rejected(tmp_path: Path, parts: list[tuple[str, bytes, str | None]]) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    assert _post_raw(h, parts).status_code == 400
+    assert h.backend.calls == []
+    _assert_nothing_stored(h)
+
+
+def test_non_form_data_disposition_rejected(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    body, headers = _multipart([("credential_text", MATERIAL.encode(), None)])
+    body = body.replace(b"Content-Disposition: form-data;", b"Content-Disposition: attachment;", 1)
+    response = h.client.post("/connections/submit", content=body, headers=headers, follow_redirects=False)
+    assert response.status_code == 400
+    assert h.backend.calls == []
