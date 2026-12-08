@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from mcp_account_kit.credentials import MAX_CREDENTIAL_BYTES, CredentialError, CredentialStore, StoredCredential
+from mcp_account_kit.credentials import (
+    MAX_CREDENTIAL_BYTES,
+    SEAL_MAGIC,
+    CredentialError,
+    CredentialStore,
+    StoredCredential,
+)
 
 KEY = b"k" * 32
 SECRET = "synthetic-credential-0123456789"
@@ -137,3 +143,73 @@ def test_invalid_construction_and_input(tmp_path: Path) -> None:
     with pytest.raises(CredentialError):
         store.save("", subject="account-1")
     assert store.load() is None
+
+
+def test_nonce_is_fresh_on_every_save(tmp_path: Path) -> None:
+    path = tmp_path / "credential.bin"
+    store = _store(path)
+    seen: set[bytes] = set()
+    blobs: set[bytes] = set()
+    for _ in range(16):
+        store.save(SECRET, subject="account-1")
+        raw = path.read_bytes()
+        seen.add(raw[len(SEAL_MAGIC) : len(SEAL_MAGIC) + 12])
+        blobs.add(raw)
+    assert len(seen) == 16 and len(blobs) == 16
+
+
+def test_seal_magic_is_bound_into_aad(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    path = tmp_path / "credential.bin"
+    aad_prefix = "example-mcp:credential:person-a"
+    nonce = b"n" * 12
+    payload = b'{"saved_at": 1.0, "secret": "s", "subject": "a"}'
+    # Same key and AAD prefix but sealed without the format magic in the AAD: must not open.
+    path.write_bytes(SEAL_MAGIC + nonce + AESGCM(KEY).encrypt(nonce, payload, aad_prefix.encode()))
+    with pytest.raises(CredentialError):
+        CredentialStore(path, key=KEY, aad_prefix=aad_prefix).load()
+
+
+@pytest.mark.parametrize("saved_at", ["NaN", "Infinity", "-Infinity"])
+def test_non_finite_saved_at_rejected(tmp_path: Path, saved_at: str) -> None:
+    path = tmp_path / "credential.json"
+    path.write_text(f'{{"secret": "s", "subject": "a", "saved_at": {saved_at}}}')
+    with pytest.raises(CredentialError):
+        _store(path, key=None).load()
+
+
+def test_oversize_checked_before_encrypting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import mcp_account_kit.credentials as credentials
+
+    def _no_encrypt(*_a: object, **_k: object) -> bytes:
+        raise AssertionError("encrypted an oversize credential")
+
+    monkeypatch.setattr(credentials.AESGCM, "encrypt", _no_encrypt)
+    with pytest.raises(CredentialError):
+        _store(tmp_path / "credential.bin").save("x" * MAX_CREDENTIAL_BYTES, subject="account-1")
+
+
+def test_write_and_clear_os_errors_become_credential_errors(tmp_path: Path) -> None:
+    # The credential path is a directory: writing and deleting both fail at the OS level.
+    path = tmp_path / "credential.bin"
+    path.mkdir()
+    (path / "keep").write_text("x")
+    store = _store(path)
+    with pytest.raises(CredentialError) as saved:
+        store.save(SECRET, subject="account-1")
+    assert SECRET not in str(saved.value)
+    with pytest.raises(CredentialError):
+        store.clear()
+    assert (path / "keep").exists()
+
+
+def test_clear_on_symlink_removes_link_and_keeps_target(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere.bin"
+    _store(target).save(SECRET, subject="account-1")
+    before = target.read_bytes()
+    link = tmp_path / "credential.bin"
+    os.symlink(target, link)
+    assert _store(link).clear() is True
+    assert not link.exists() and not link.is_symlink()
+    assert target.read_bytes() == before

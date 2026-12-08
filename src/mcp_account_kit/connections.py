@@ -13,7 +13,7 @@ import html
 import logging
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -452,8 +452,70 @@ class _SubmitRejected(Exception):
         self.message = message
 
 
-class _BodyTooLarge(Exception):
-    pass
+_MAX_PARTS = 4
+_UNREADABLE = "The upload could not be read."
+
+
+@dataclass
+class _Part:
+    name: str
+    is_file: bool
+    data: bytearray = field(default_factory=bytearray)
+
+
+class _CredentialParts:
+    """``python-multipart`` callbacks that keep every part in memory (never a temporary file).
+
+    The caller bounds the whole body, so memory use is bounded too. At most ``_MAX_PARTS`` parts and one file part.
+    """
+
+    def __init__(self) -> None:
+        self.parts: list[_Part] = []
+        self._header_name = b""
+        self._header_value = b""
+        self._disposition = b""
+
+    def callbacks(self) -> Any:
+        return {
+            "on_part_begin": self._part_begin,
+            "on_header_field": self._header_field,
+            "on_header_value": self._header_value_cb,
+            "on_header_end": self._header_end,
+            "on_headers_finished": self._headers_finished,
+            "on_part_data": self._part_data,
+        }
+
+    def _part_begin(self) -> None:
+        self._disposition = b""
+
+    def _header_field(self, data: bytes, start: int, end: int) -> None:
+        self._header_name += data[start:end]
+
+    def _header_value_cb(self, data: bytes, start: int, end: int) -> None:
+        self._header_value += data[start:end]
+
+    def _header_end(self) -> None:
+        if self._header_name.lower() == b"content-disposition":
+            self._disposition = self._header_value
+        self._header_name = self._header_value = b""
+
+    def _headers_finished(self) -> None:
+        from python_multipart.multipart import parse_options_header
+
+        _kind, options = parse_options_header(self._disposition)
+        try:
+            name = options[b"name"].decode("utf-8")
+        except (KeyError, UnicodeDecodeError):
+            raise _SubmitRejected(400, _UNREADABLE) from None
+        is_file = b"filename" in options
+        if not name or len(self.parts) >= _MAX_PARTS or (is_file and any(p.is_file for p in self.parts)):
+            raise _SubmitRejected(400, _UNREADABLE)
+        self.parts.append(_Part(name, is_file))
+
+    def _part_data(self, data: bytes, start: int, end: int) -> None:
+        if not self.parts:
+            raise _SubmitRejected(400, _UNREADABLE)
+        self.parts[-1].data += data[start:end]
 
 
 class CredentialConnections(_OwnerConnections[CredentialConnectionsBackend]):
@@ -556,66 +618,60 @@ class CredentialConnections(_OwnerConnections[CredentialConnectionsBackend]):
         return self._render(request, person)
 
     async def _read_material(self, request: Any) -> str:
-        """Parse the bounded multipart body and return exactly one decoded credential, or raise ``_SubmitRejected``."""
-        from starlette.datastructures import UploadFile
-        from starlette.exceptions import HTTPException
-        from starlette.requests import Request
+        """Parse the bounded multipart body in memory and return exactly one strictly decoded credential.
+
+        Raises ``_SubmitRejected`` (400 malformed or not UTF-8, 413 too large). Only ``multipart/form-data`` is
+        accepted, so every value arrives as raw bytes and is decoded here without lossy fallbacks.
+        """
+        from python_multipart import MultipartParser
+        from python_multipart.exceptions import FormParserError
+        from python_multipart.multipart import parse_options_header
 
         max_bytes = self.form.max_bytes
         too_large = _SubmitRejected(413, f"The credential is larger than {max_bytes} bytes.")
+        media_type, params = parse_options_header(request.headers.get("content-type", ""))
+        boundary = params.get(b"boundary")
+        if media_type != b"multipart/form-data" or not boundary:
+            raise _SubmitRejected(400, "Submit the form on this page.")
         limit = max_bytes + _FORM_OVERHEAD
-        declared = request.headers.get("content-length")
-        if declared is not None:
-            try:
-                if int(declared) > limit:
-                    raise too_large
-            except ValueError:
-                raise _SubmitRejected(400, "The upload could not be read.") from None
-        received = 0
-        upstream = request.receive
-
-        async def receive() -> Any:
-            nonlocal received
-            message = await upstream()
-            if message.get("type") == "http.request":
-                received += len(message.get("body", b""))
-                if received > limit:
-                    raise _BodyTooLarge
-            return message
-
-        bounded = Request(request.scope, receive)
-        try:
-            form = await bounded.form(max_files=1, max_fields=4, max_part_size=limit)
-        except _BodyTooLarge:
-            raise too_large from None
-        except HTTPException:
-            raise _SubmitRejected(400, "The upload could not be read.") from None
-        try:
-            files = form.getlist("credential_file")
-            texts = form.getlist("credential_text")
-            if len(files) > 1 or len(texts) > 1:
-                raise _SubmitRejected(400, "Send one credential at a time.")
-            from_file = ""
-            # An empty file input may arrive as an empty plain field; any other plain value is not an upload.
-            if files and files[0] != "":
-                upload = files[0]
-                if not isinstance(upload, UploadFile):
-                    raise _SubmitRejected(400, "The upload could not be read.")
-                raw = await upload.read(max_bytes + 1)
-                if len(raw) > max_bytes:
-                    raise too_large
-                try:
-                    from_file = raw.decode("utf-8-sig")
-                except UnicodeDecodeError:
-                    raise _SubmitRejected(400, "The file is not UTF-8 text.") from None
-            from_text = texts[0] if texts else ""
-            if not isinstance(from_text, str):
-                raise _SubmitRejected(400, "The upload could not be read.")
-            from_text = from_text.removeprefix("\ufeff")
-            if len(from_text.encode("utf-8")) > max_bytes:
+        declared = request.headers.getlist("content-length")
+        if declared:
+            if len(declared) != 1 or not declared[0].isdigit():
+                raise _SubmitRejected(400, _UNREADABLE)
+            if int(declared[0]) > limit:
                 raise too_large
-        finally:
-            await form.close()
+        collected = _CredentialParts()
+        parser = MultipartParser(boundary, collected.callbacks())
+        received = 0
+        try:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > limit:
+                    raise too_large
+                parser.write(chunk)
+            parser.finalize()
+        except FormParserError:
+            raise _SubmitRejected(400, _UNREADABLE) from None
+        by_name: dict[str, list[_Part]] = {}
+        for part in collected.parts:
+            by_name.setdefault(part.name, []).append(part)
+        files = by_name.get("credential_file", [])
+        texts = by_name.get("credential_text", [])
+        if len(files) > 1 or len(texts) > 1:
+            raise _SubmitRejected(400, "Send one credential at a time.")
+        # An empty file input may arrive as an empty plain field; any other plain value is not an upload.
+        if (files and not files[0].is_file and files[0].data) or (texts and texts[0].is_file):
+            raise _SubmitRejected(400, _UNREADABLE)
+        decoded: list[str] = []
+        for parts in (files, texts):
+            raw = bytes(parts[0].data) if parts else b""
+            if len(raw) > max_bytes:
+                raise too_large
+            try:
+                decoded.append(raw.decode("utf-8-sig"))
+            except UnicodeDecodeError:
+                raise _SubmitRejected(400, "The credential is not UTF-8 text.") from None
+        from_file, from_text = decoded
         has_file, has_text = bool(from_file.strip()), bool(from_text.strip())
         if has_file == has_text:
             raise _SubmitRejected(400, "Upload a file or paste the credential, not both.")

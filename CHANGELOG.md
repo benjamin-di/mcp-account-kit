@@ -5,17 +5,21 @@ All notable changes to `mcp-account-kit` are documented in this file.
 ## 0.3.0
 
 - `credentials`: `CredentialStore` keeps one provider credential (API token or
-  exported credential file) per file, AES-256-GCM sealed with a caller-supplied
-  per-person AAD (plaintext only without a key, for local stdio use), written
-  atomically with mode `0600`, symlinks refused, capped at 64 KiB;
-  `StoredCredential` hides the secret from `repr`; `CredentialError`.
+  exported credential file) per file, AES-256-GCM sealed with the format magic
+  and a caller-supplied per-person AAD (plaintext only without a key, for local
+  stdio use), written atomically with mode `0600`, symlinks refused (`clear()`
+  removes a symlink, never its target), capped at 64 KiB; OS failures surface
+  as `CredentialError`; `StoredCredential` hides the secret from `repr`.
 - `connections`: `CredentialConnections` personal-only Connections page for
   providers without a web sign-in. The OIDC owner uploads or pastes a
   credential; the `CredentialConnectionsBackend` validates and stores it and
   returns a `CredentialResult`. Submissions require identity, same `Origin`,
-  and a recent sign-in, and are bounded by `CredentialForm.max_bytes` while
-  streaming. No login service (`login_url`/`login_token`) is needed. The
-  material is never logged or echoed.
+  and a recent sign-in. Only `multipart/form-data` is accepted; the body is
+  bounded by `CredentialForm.max_bytes` (default 1 MiB) while streaming and
+  parsed entirely in memory, so credential bytes never reach a temporary file;
+  values are decoded as strict UTF-8. No login service
+  (`login_url`/`login_token`) is needed. The material is never logged or
+  echoed. The `[web]` extra now declares `python-multipart`.
 - `PersonalConnections` is unchanged for callers; its identity, refusal and
   disconnect handling now live in a shared private base class.
 - `BrowserRoutes` accepts either Connections flow.

@@ -900,6 +900,7 @@ login-base = [
 ]
 web = [
     { name = "account-connections" },
+    { name = "python-multipart" },
     { name = "signin-window", extra = ["oidc"] },
     { name = "starlette" },
 ]
@@ -910,6 +911,7 @@ dev = [
     { name = "httpx" },
     { name = "mypy" },
     { name = "pytest" },
+    { name = "python-multipart" },
     { name = "ruff" },
     { name = "signin-window", extra = ["oidc"] },
     { name = "starlette" },
@@ -922,6 +924,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=44" },
     { name = "fastmcp", specifier = ">=3" },
     { name = "patchright", marker = "extra == 'login-base'", specifier = "==1.61.2" },
+    { name = "python-multipart", marker = "extra == 'web'", specifier = ">=0.0.18" },
     { name = "signin-window", marker = "extra == 'login'", specifier = ">=0.17.1,<0.18" },
     { name = "signin-window", marker = "extra == 'login-base'", specifier = ">=0.17.1,<0.18" },
     { name = "signin-window", extras = ["oidc"], marker = "extra == 'web'", specifier = ">=0.17.1,<0.18" },
@@ -937,6 +940,7 @@ dev = [
     { name = "httpx", specifier = ">=0.28" },
     { name = "mypy", specifier = ">=1.14" },
     { name = "pytest", specifier = ">=8" },
+    { name = "python-multipart", specifier = ">=0.0.18" },
     { name = "ruff", specifier = ">=0.14" },
     { name = "signin-window", extras = ["oidc"], specifier = ">=0.17.1,<0.18" },
     { name = "starlette", specifier = ">=0.40" },

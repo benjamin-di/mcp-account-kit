@@ -7,7 +7,9 @@ from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "mcp_account_kit"
 TESTS_ROOT = Path(__file__).resolve().parents[1] / "tests"
-OPTIONAL_DEPS = frozenset({"signin_window", "account_connections", "starlette", "uvicorn", "patchright"})
+OPTIONAL_DEPS = frozenset(
+    {"signin_window", "account_connections", "python_multipart", "starlette", "uvicorn", "patchright"}
+)
 PRIVATE_MARKERS = ("dickgiesser.net", "nas-hk", "op://")
 
 

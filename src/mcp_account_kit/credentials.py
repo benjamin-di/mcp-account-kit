@@ -1,17 +1,20 @@
 """Single-credential storage (an API token or exported credential file) with optional AES-256-GCM sealing.
 
-``CredentialStore`` keeps one secret per file. With ``key`` configured, the payload is sealed with AES-256-GCM
-and ``aad_prefix`` is the associated authenticated data. Callers pass an ``aad_prefix`` that already names the
-person (for example ``f"my-mcp:credential:{person_id}"``), so a sealed file copied into another person's path
-fails to open. Without ``key`` the file is plaintext JSON; use that only for local single-user (stdio) setups.
+``CredentialStore`` keeps one secret per file. With ``key`` configured, the payload is sealed with AES-256-GCM;
+the associated authenticated data is ``SEAL_MAGIC`` + NUL + ``aad_prefix``. Callers pass an ``aad_prefix`` that
+already names the person (for example ``f"my-mcp:credential:{person_id}"``), so a sealed file copied into another
+person's path fails to open. Without ``key`` the file is plaintext JSON; use that only for local
+single-user (stdio) setups.
 
 Files are written atomically with mode 0600, symlinks are refused, and files are capped at
-``MAX_CREDENTIAL_BYTES``.
+``MAX_CREDENTIAL_BYTES``. ``clear()`` on a symlinked path removes the link and never touches its target.
+OS failures surface as ``CredentialError`` naming only the exception type.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -21,7 +24,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .fsio import atomic_write_bytes, locked, read_private
+from .fsio import _fsync_dir, atomic_write_bytes, locked, read_private
 
 MAX_CREDENTIAL_BYTES = 64 * 1024
 SEAL_MAGIC = b"MAKCRED1"
@@ -52,12 +55,15 @@ class CredentialStore:
             raise ValueError("key must be exactly 32 bytes (AES-256)")
         self.path = Path(path)
         self._key = key
-        self._aad = aad_prefix.encode()
+        self._aad = SEAL_MAGIC + b"\0" + aad_prefix.encode()
         self._lock = threading.RLock()
         self._lock_path = self.path.with_name(f".{self.path.name}.lock")
 
     def _encode(self, payload: dict[str, Any]) -> bytes:
         plaintext = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        overhead = 0 if self._key is None else len(SEAL_MAGIC) + _NONCE + _TAG
+        if len(plaintext) + overhead > MAX_CREDENTIAL_BYTES:
+            raise CredentialError("credential exceeds maximum size")
         if self._key is None:
             return plaintext
         nonce = os.urandom(_NONCE)
@@ -103,6 +109,7 @@ class CredentialStore:
                 or not isinstance(subject, str)
                 or not isinstance(saved_at, int | float)
                 or isinstance(saved_at, bool)
+                or not math.isfinite(saved_at)
             ):
                 raise CredentialError("credential payload has invalid fields")
             return StoredCredential(secret=secret, subject=subject, saved_at=float(saved_at))
@@ -112,16 +119,25 @@ class CredentialStore:
         if not isinstance(secret, str) or not secret:
             raise CredentialError("credential must be a non-empty string")
         encoded = self._encode({"secret": secret, "subject": str(subject), "saved_at": time.time()})
-        if len(encoded) > MAX_CREDENTIAL_BYTES:
-            raise CredentialError("credential exceeds maximum size")
-        with self._lock, locked(self._lock_path):
-            if self.path.is_symlink():
-                raise CredentialError("credential path is a symlink")
-            atomic_write_bytes(self.path, encoded)
+        try:
+            with self._lock, locked(self._lock_path):
+                if self.path.is_symlink():
+                    raise CredentialError("credential path is a symlink")
+                atomic_write_bytes(self.path, encoded)
+        except OSError as exc:
+            raise CredentialError(f"credential not saved: {type(exc).__name__}") from None
 
     def clear(self) -> bool:
-        """Delete the stored credential; return ``True`` if a file existed. Safe to repeat."""
-        with self._lock, locked(self._lock_path):
-            existed = self.path.exists() or self.path.is_symlink()
-            self.path.unlink(missing_ok=True)
-            return existed
+        """Delete the stored credential; return ``True`` if a file existed. Safe to repeat.
+
+        A symlink at ``path`` is removed itself; its target is left untouched.
+        """
+        try:
+            with self._lock, locked(self._lock_path):
+                existed = self.path.is_symlink() or self.path.exists()
+                self.path.unlink(missing_ok=True)
+                if existed:
+                    _fsync_dir(self.path.parent)
+                return existed
+        except OSError as exc:
+            raise CredentialError(f"credential not cleared: {type(exc).__name__}") from None

@@ -44,7 +44,8 @@ app = CredentialConnections(backend, config, form).build_app()
 The backend implements `CredentialConnectionsBackend`; `publish_credential(person_id, *, material,
 expected_attempt)` checks the material with the provider and returns `CredentialResult(ok, message)`. The message
 is shown escaped and must never contain the credential. Submits need a verified identity, the page's `Origin`
-and a sign-in confirmed within five minutes; exactly one of file or text; at most `max_bytes` of UTF-8.
+and a sign-in confirmed within five minutes; a `multipart/form-data` body with exactly one of file or text; at
+most `max_bytes` (default 1 MiB) of strict UTF-8. The body is parsed in memory and never spooled to disk.
 
 `CredentialStore(path, key=..., aad_prefix=f"my-mcp:credential:{person_id}")` stores the credential sealed with
 AES-256-GCM (`key` is 32 bytes; `None` writes plaintext for local single-user use). Include the person id in
