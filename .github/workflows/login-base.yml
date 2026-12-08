@@ -122,6 +122,7 @@ jobs:
             patchright --version
             command -v Xvfb
             command -v x11vnc
+            command -v Xvnc
             test -f /opt/novnc/vnc.html
           '
       - name: Promote verified digest on tag release

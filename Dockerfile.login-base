@@ -31,6 +31,7 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends \
       libgl1-mesa-dri \
       libvulkan1 \
       mesa-vulkan-drivers \
+      tigervnc-standalone-server \
       x11vnc \
       xvfb \
  && curl --fail --silent --show-error --location \
