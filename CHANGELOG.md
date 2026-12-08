@@ -2,6 +2,24 @@
 
 All notable changes to `mcp-account-kit` are documented in this file.
 
+## 0.3.0
+
+- `credentials`: `CredentialStore` keeps one provider credential (API token or
+  exported credential file) per file, AES-256-GCM sealed with a caller-supplied
+  per-person AAD (plaintext only without a key, for local stdio use), written
+  atomically with mode `0600`, symlinks refused, capped at 64 KiB;
+  `StoredCredential` hides the secret from `repr`; `CredentialError`.
+- `connections`: `CredentialConnections` personal-only Connections page for
+  providers without a web sign-in. The OIDC owner uploads or pastes a
+  credential; the `CredentialConnectionsBackend` validates and stores it and
+  returns a `CredentialResult`. Submissions require identity, same `Origin`,
+  and a recent sign-in, and are bounded by `CredentialForm.max_bytes` while
+  streaming. No login service (`login_url`/`login_token`) is needed. The
+  material is never logged or echoed.
+- `PersonalConnections` is unchanged for callers; its identity, refusal and
+  disconnect handling now live in a shared private base class.
+- `BrowserRoutes` accepts either Connections flow.
+
 ## 0.2.0
 
 - `safety`: `strip_control_chars` (ANSI CSI/OSC + C0/C1 control stripping),
