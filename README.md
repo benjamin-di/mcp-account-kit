@@ -27,6 +27,29 @@ from mcp_account_kit.safety import check_allowed_url, lean_input_schema, strip_c
 from mcp_account_kit.testing import assert_mcp_server_contract
 ```
 
+## Credential Connections
+
+For providers with no web sign-in (native-app-only accounts), `CredentialConnections` serves the same
+OIDC-guarded, personal-only Connections page as `PersonalConnections`, but the owner uploads a file or pastes a
+credential instead of opening a sign-in window. Requires the `[web]` extra; `login_url`/`login_token` may be empty.
+
+```python
+from mcp_account_kit.connections import CredentialConnections, CredentialForm, CredentialResult
+from mcp_account_kit.credentials import CredentialStore
+
+form = CredentialForm(title="Upload your credential", instructions=("Export it from the app.",), max_bytes=65536)
+app = CredentialConnections(backend, config, form).build_app()
+```
+
+The backend implements `CredentialConnectionsBackend`; `publish_credential(person_id, *, material,
+expected_attempt)` checks the material with the provider and returns `CredentialResult(ok, message)`. The message
+is shown escaped and must never contain the credential. Submits need a verified identity, the page's `Origin`
+and a sign-in confirmed within five minutes; exactly one of file or text; at most `max_bytes` of UTF-8.
+
+`CredentialStore(path, key=..., aad_prefix=f"my-mcp:credential:{person_id}")` stores the credential sealed with
+AES-256-GCM (`key` is 32 bytes; `None` writes plaintext for local single-user use). Include the person id in
+`aad_prefix` so a file moved to another person's path fails to open.
+
 ## Hosted Login Base Image
 
 `Dockerfile.login-base` publishes `ghcr.io/benjamin-di/mcp-login-base` (`USER 1000:1000`, managed Chrome policy pre-installed). Downstream login services build from it with `FROM ghcr.io/benjamin-di/mcp-login-base:<version>@sha256:<digest>`.

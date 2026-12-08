@@ -1,6 +1,8 @@
-"""Hosted personal-only Connections UI built on ``signin-window`` (``BrowserAuth`` + ``Relay`` + ``LoginClient``).
+"""Hosted personal-only Connections UI built on ``signin-window``.
 
-Personal-only (never shared): only the authenticated OIDC owner can start a sign-in window or disconnect
+``PersonalConnections`` hands over a provider session through a sign-in window (``BrowserAuth`` + ``Relay`` +
+``LoginClient``); ``CredentialConnections`` accepts an uploaded or pasted credential for providers without a web
+sign-in. Personal-only (never shared): only the authenticated OIDC owner can connect or disconnect
 their own provider connection. Requires the ``[web]`` optional dependency group at runtime.
 """
 
@@ -8,12 +10,15 @@ from __future__ import annotations
 
 import hashlib
 import html
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
+
+_log = logging.getLogger(__name__)
 
 
 class ConnectionsConfigError(Exception):
@@ -125,27 +130,36 @@ def configured_browser_auth(
         ) from None
 
 
-class PersonalConnections:
-    """OIDC-guarded personal-only Connections page + ``signin-window`` Relay wired to a backend."""
+class _OwnerBackend(Protocol):
+    """Backend methods shared by every personal Connections flow."""
+
+    def ensure_person(
+        self,
+        person_id: str,
+        *,
+        identity: Any,
+        label: str | None = None,
+        explicit: bool = False,
+    ) -> None: ...
+
+    def is_disconnected(self, person_id: str) -> bool: ...
+
+    def is_signed_in(self, person_id: str) -> bool: ...
+
+    def disconnect(self, person_id: str) -> None: ...
+
+
+class _OwnerConnections[B: _OwnerBackend]:
+    """OIDC identity, person resolution, refusal and disconnect shared by the personal Connections flows."""
 
     def __init__(
         self,
-        backend: ConnectionsAccountBackend,
+        backend: B,
         config: PersonalConnectionsConfig,
         *,
-        auth: Any | None = None,
-        claim: str | None = None,
-        client: Any | None = None,
+        auth: Any | None,
+        claim: str | None,
     ) -> None:
-        from signin_window.client import LoginClient
-        from signin_window.page import PageText
-        from signin_window.relay import Relay
-
-        prefix = config.env_prefix
-        if not config.public_url or not config.login_url or not config.login_token:
-            raise ConnectionsConfigError(
-                f"Connections requires {prefix}_PUBLIC_URL, {prefix}_LOGIN_URL, and {prefix}_LOGIN_TOKEN"
-            )
         self.backend = backend
         self.config = config
         if auth is None:
@@ -158,19 +172,6 @@ class PersonalConnections:
         self.claim = claim
         self.prefix = urlsplit(config.public_url).path.rstrip("/")
         self.path = self.prefix + "/connections/"
-        self.client = client or LoginClient(config.login_url, config.login_token)
-        self.relay = Relay(
-            self.client,
-            config.public_url.rstrip("/") + "/connect",
-            authorize=self.authorize,
-            on_signed_in=self.on_signed_in,
-            text=PageText(
-                service=config.display_name,
-                reconnect=True,
-                identity=config.page_identity,
-                return_url=self.path,
-            ),
-        )
 
     def _person_id(self, ident: dict[str, Any]) -> str:
         if self.config.subject_mode:
@@ -191,6 +192,87 @@ class PersonalConnections:
 
         sub = ident.get("subject") or ident.get("sub") or ""
         return Identity(self.auth.config.issuer, str(sub))
+
+    def _app(self, routes: list[Any]) -> Any:
+        from starlette.applications import Starlette
+        from starlette.routing import Route
+
+        root_path = f"{self.prefix}/" if self.prefix else "/"
+        conn_prefix = f"{self.prefix}/connections"
+        app: Any = Starlette(
+            routes=[
+                Route(root_path, self._root, methods=["GET"]),
+                Route(conn_prefix, self._root, methods=["GET"]),
+                Route(f"{conn_prefix}/disconnect", self._disconnect, methods=["POST"]),
+                *routes,
+                *self.auth.routes(conn_prefix),
+            ]
+        )
+        wrap = getattr(self.auth, "middleware", None)
+        return wrap(app) if callable(wrap) else app
+
+    def _refused(self, request: Any) -> Any:
+        refused = getattr(self.auth, "refused", None)
+        if callable(refused):
+            return refused(request)
+        from starlette.responses import HTMLResponse
+
+        return HTMLResponse("Forbidden", status_code=403)
+
+    async def _root(self, _request: Any) -> Any:
+        from starlette.responses import RedirectResponse
+
+        return RedirectResponse(url=self.path, status_code=303, headers={"Cache-Control": "no-store"})
+
+    async def _disconnect(self, request: Any) -> Any:
+        from starlette.responses import HTMLResponse, RedirectResponse
+
+        ident = self.auth.identity(request)
+        if not isinstance(ident, dict) or not self.auth.origin_ok(request):
+            return self._refused(request)
+        try:
+            person = self._person_id(ident)
+        except ConnectionsConfigError:
+            return HTMLResponse("Forbidden", status_code=403)
+        self.backend.disconnect(person)
+        return RedirectResponse(url=self.path, status_code=303, headers={"Cache-Control": "no-store"})
+
+
+class PersonalConnections(_OwnerConnections[ConnectionsAccountBackend]):
+    """OIDC-guarded personal-only Connections page + ``signin-window`` Relay wired to a backend."""
+
+    def __init__(
+        self,
+        backend: ConnectionsAccountBackend,
+        config: PersonalConnectionsConfig,
+        *,
+        auth: Any | None = None,
+        claim: str | None = None,
+        client: Any | None = None,
+    ) -> None:
+        from signin_window.client import LoginClient
+        from signin_window.page import PageText
+        from signin_window.relay import Relay
+
+        prefix = config.env_prefix
+        if not config.public_url or not config.login_url or not config.login_token:
+            raise ConnectionsConfigError(
+                f"Connections requires {prefix}_PUBLIC_URL, {prefix}_LOGIN_URL, and {prefix}_LOGIN_TOKEN"
+            )
+        super().__init__(backend, config, auth=auth, claim=claim)
+        self.client = client or LoginClient(config.login_url, config.login_token)
+        self.relay = Relay(
+            self.client,
+            config.public_url.rstrip("/") + "/connect",
+            authorize=self.authorize,
+            on_signed_in=self.on_signed_in,
+            text=PageText(
+                service=config.display_name,
+                reconnect=True,
+                identity=config.page_identity,
+                return_url=self.path,
+            ),
+        )
 
     def authorize(self, connection: Any, link: Any, _action: str) -> bool:
         ident = self.auth.identity(connection)
@@ -221,37 +303,16 @@ class PersonalConnections:
         return "connected" if ok else "failed"
 
     def build_app(self) -> Any:
-        from starlette.applications import Starlette
         from starlette.routing import Route
 
-        root_path = f"{self.prefix}/" if self.prefix else "/"
         conn_prefix = f"{self.prefix}/connections"
-        connect_prefix = f"{self.prefix}/connect"
-        routes: list[Any] = [
-            Route(root_path, self._root, methods=["GET"]),
-            Route(conn_prefix, self._root, methods=["GET"]),
-            Route(f"{conn_prefix}/", self._index, methods=["GET"]),
-            Route(f"{conn_prefix}/start", self._start, methods=["POST"]),
-            Route(f"{conn_prefix}/disconnect", self._disconnect, methods=["POST"]),
-            *self.auth.routes(conn_prefix),
-            *self.relay.routes(connect_prefix),
-        ]
-        app: Any = Starlette(routes=routes)
-        wrap = getattr(self.auth, "middleware", None)
-        return wrap(app) if callable(wrap) else app
-
-    def _refused(self, request: Any) -> Any:
-        refused = getattr(self.auth, "refused", None)
-        if callable(refused):
-            return refused(request)
-        from starlette.responses import HTMLResponse
-
-        return HTMLResponse("Forbidden", status_code=403)
-
-    async def _root(self, _request: Any) -> Any:
-        from starlette.responses import RedirectResponse
-
-        return RedirectResponse(url=self.path, status_code=303, headers={"Cache-Control": "no-store"})
+        return self._app(
+            [
+                Route(f"{conn_prefix}/", self._index, methods=["GET"]),
+                Route(f"{conn_prefix}/start", self._start, methods=["POST"]),
+                *self.relay.routes(f"{self.prefix}/connect"),
+            ]
+        )
 
     async def _index(self, request: Any) -> Any:
         from signin_window.connections import badge
@@ -333,18 +394,274 @@ class PersonalConnections:
             return HTMLResponse("Too many sign-in attempts; wait a few minutes and try again.", status_code=429)
         return RedirectResponse(url=link.url, status_code=303, headers={"Cache-Control": "no-store"})
 
-    async def _disconnect(self, request: Any) -> Any:
+
+@dataclass(frozen=True)
+class CredentialResult:
+    """Outcome of validating and storing an uploaded credential.
+
+    ``message`` is shown to the person (HTML-escaped); it must never contain the credential itself.
+    """
+
+    ok: bool
+    message: str
+
+
+@dataclass(frozen=True)
+class CredentialForm:
+    """Display text and limits for the ``CredentialConnections`` upload form."""
+
+    title: str
+    instructions: tuple[str, ...]
+    file_label: str = "Upload file"
+    paste_label: str = "Or paste"
+    accept: str = ".txt"
+    max_bytes: int = 1_048_576
+
+
+class CredentialConnectionsBackend(Protocol):
+    """Provider-owned account store contract consumed by ``CredentialConnections``."""
+
+    def ensure_person(
+        self,
+        person_id: str,
+        *,
+        identity: Any,
+        label: str | None = None,
+        explicit: bool = False,
+    ) -> None: ...
+
+    def is_disconnected(self, person_id: str) -> bool: ...
+
+    def is_signed_in(self, person_id: str) -> bool: ...
+
+    def begin_connect(self, person_id: str) -> str: ...
+
+    def publish_credential(self, person_id: str, *, material: str, expected_attempt: str) -> CredentialResult: ...
+
+    def disconnect(self, person_id: str) -> None: ...
+
+
+# Room for multipart framing and the empty sibling field on top of ``CredentialForm.max_bytes``.
+_FORM_OVERHEAD = 16 * 1024
+
+
+class _SubmitRejected(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class CredentialConnections(_OwnerConnections[CredentialConnectionsBackend]):
+    """OIDC-guarded personal-only Connections page where the owner uploads or pastes a provider credential.
+
+    For providers without a web sign-in: the backend validates the submitted material with the provider and
+    stores it. No sign-in window or login service is involved, so ``login_url``/``login_token`` may be empty.
+    The material is never logged or echoed back.
+    """
+
+    def __init__(
+        self,
+        backend: CredentialConnectionsBackend,
+        config: PersonalConnectionsConfig,
+        form: CredentialForm,
+        *,
+        auth: Any | None = None,
+        claim: str | None = None,
+    ) -> None:
+        if not config.public_url:
+            raise ConnectionsConfigError(f"Connections requires {config.env_prefix}_PUBLIC_URL")
+        if form.max_bytes < 1:
+            raise ValueError("CredentialForm.max_bytes must be positive")
+        super().__init__(backend, config, auth=auth, claim=claim)
+        self.form = form
+
+    def build_app(self) -> Any:
+        from starlette.routing import Route
+
+        conn_prefix = f"{self.prefix}/connections"
+        return self._app(
+            [
+                Route(f"{conn_prefix}/", self._index, methods=["GET"]),
+                Route(f"{conn_prefix}/submit", self._submit, methods=["POST"]),
+            ]
+        )
+
+    def _render(self, request: Any, person: str, *, status: int = 200, notice: str = "", ok: bool = False) -> Any:
+        from signin_window.connections import badge
+        from signin_window.connections import page as connection_page
+        from starlette.responses import HTMLResponse
+
+        disconnected = self.backend.is_disconnected(person)
+        signed_in = self.backend.is_signed_in(person) and not disconnected
+        status_badge = badge("Connected", "ok") if signed_in else badge("Not connected", "neutral")
+        display = html.escape(self.config.display_name)
+        form = self.form
+        safe_path = html.escape(self.path, quote=True)
+        body = f'<article><div class="card-head"><h2>{display} account</h2>{status_badge}</div>'
+        if notice:
+            tone = "ok" if ok else "bad"
+            body += f'<p class="notice {tone}" role="status">{html.escape(notice)}</p>'
+        steps = "".join(f"<li>{html.escape(step)}</li>" for step in form.instructions)
+        body += (
+            f"<h3>{html.escape(form.title)}</h3>"
+            + (f"<ol>{steps}</ol>" if steps else "")
+            + f'<form method="post" action="{safe_path}submit" enctype="multipart/form-data">'
+            f"<p><label>{html.escape(form.file_label)}<br>"
+            f'<input type="file" name="credential_file" accept="{html.escape(form.accept, quote=True)}"></label></p>'
+            f"<p><label>{html.escape(form.paste_label)}<br>"
+            '<textarea name="credential_text" rows="6" autocomplete="off" spellcheck="false"></textarea>'
+            "</label></p>"
+            f'<button type="submit">{"Replace" if signed_in else "Connect"} {display}</button></form>'
+            '<div class="actions">'
+        )
+        if signed_in:
+            body += (
+                f'<form method="post" action="{safe_path}disconnect">'
+                '<button type="submit" class="secondary">Disconnect</button></form>'
+            )
+        body += (
+            f'<form method="post" action="{safe_path}logout">'
+            '<button type="submit" class="secondary">Sign out</button></form>'
+            "</div></article>"
+        )
+        return HTMLResponse(
+            connection_page(
+                self.config.display_name,
+                body,
+                intro=self.config.intro_text,
+                login_url=f"{self.path}login",
+                suite=self.auth.suite(request),
+                identity=self.config.page_identity,
+            ),
+            status_code=status,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _index(self, request: Any) -> Any:
         from starlette.responses import HTMLResponse, RedirectResponse
 
         ident = self.auth.identity(request)
-        if not isinstance(ident, dict) or not self.auth.origin_ok(request):
-            return self._refused(request)
+        if not isinstance(ident, dict):
+            return RedirectResponse(url=f"{self.path}login", status_code=303, headers={"Cache-Control": "no-store"})
         try:
             person = self._person_id(ident)
         except ConnectionsConfigError:
             return HTMLResponse("Forbidden", status_code=403)
-        self.backend.disconnect(person)
-        return RedirectResponse(url=self.path, status_code=303, headers={"Cache-Control": "no-store"})
+        self.backend.ensure_person(person, identity=self._identity(ident), label=ident.get("label"))
+        return self._render(request, person)
+
+    async def _read_material(self, request: Any) -> str:
+        """Parse the bounded multipart body and return exactly one decoded credential, or raise ``_SubmitRejected``."""
+        from starlette.datastructures import UploadFile
+        from starlette.exceptions import HTTPException
+        from starlette.requests import Request
+
+        max_bytes = self.form.max_bytes
+        too_large = _SubmitRejected(413, f"The credential is larger than {max_bytes} bytes.")
+        limit = max_bytes + _FORM_OVERHEAD
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > limit:
+                    raise too_large
+            except ValueError:
+                raise _SubmitRejected(400, "The upload could not be read.") from None
+        received = 0
+        upstream = request.receive
+
+        async def receive() -> Any:
+            nonlocal received
+            message = await upstream()
+            if message.get("type") == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise _BodyTooLarge
+            return message
+
+        bounded = Request(request.scope, receive)
+        try:
+            form = await bounded.form(max_files=1, max_fields=4, max_part_size=limit)
+        except _BodyTooLarge:
+            raise too_large from None
+        except HTTPException:
+            raise _SubmitRejected(400, "The upload could not be read.") from None
+        try:
+            files = form.getlist("credential_file")
+            texts = form.getlist("credential_text")
+            if len(files) > 1 or len(texts) > 1:
+                raise _SubmitRejected(400, "Send one credential at a time.")
+            from_file = ""
+            # An empty file input may arrive as an empty plain field; any other plain value is not an upload.
+            if files and files[0] != "":
+                upload = files[0]
+                if not isinstance(upload, UploadFile):
+                    raise _SubmitRejected(400, "The upload could not be read.")
+                raw = await upload.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise too_large
+                try:
+                    from_file = raw.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    raise _SubmitRejected(400, "The file is not UTF-8 text.") from None
+            from_text = texts[0] if texts else ""
+            if not isinstance(from_text, str):
+                raise _SubmitRejected(400, "The upload could not be read.")
+            from_text = from_text.removeprefix("\ufeff")
+            if len(from_text.encode("utf-8")) > max_bytes:
+                raise too_large
+        finally:
+            await form.close()
+        has_file, has_text = bool(from_file.strip()), bool(from_text.strip())
+        if has_file == has_text:
+            raise _SubmitRejected(400, "Upload a file or paste the credential, not both.")
+        return from_file if has_file else from_text
+
+    async def _submit(self, request: Any) -> Any:
+        from starlette.concurrency import run_in_threadpool
+        from starlette.responses import HTMLResponse
+
+        ident = self.auth.identity(request)
+        if not isinstance(ident, dict) or not self.auth.origin_ok(request):
+            return self._refused(request)
+        stale = self.auth.require_fresh(
+            request,
+            max_age=300,
+            next=self.path,
+            action=f"connect {self.config.display_name}",
+        )
+        if stale is not None:
+            return stale
+        try:
+            person = self._person_id(ident)
+        except ConnectionsConfigError:
+            return HTMLResponse("Forbidden", status_code=403)
+        try:
+            material = await self._read_material(request)
+        except _SubmitRejected as exc:
+            return self._render(request, person, status=exc.status, notice=exc.message)
+        self.backend.ensure_person(person, identity=self._identity(ident), label=ident.get("label"), explicit=True)
+        attempt = self.backend.begin_connect(person)
+        try:
+            result = await run_in_threadpool(
+                lambda: self.backend.publish_credential(person, material=material, expected_attempt=attempt)
+            )
+        except Exception as exc:
+            # Exception text may quote the material: record the type only.
+            _log.warning("credential publish failed: %s", type(exc).__name__)
+            result = None
+        if not isinstance(result, CredentialResult):
+            return self._render(
+                request,
+                person,
+                status=502,
+                notice=f"{self.config.display_name} could not check the credential. Nothing was saved; try again.",
+            )
+        return self._render(request, person, status=200 if result.ok else 422, notice=result.message, ok=result.ok)
 
 
 def _split_host_header(host: str) -> tuple[str, str | None] | None:
@@ -398,7 +715,7 @@ class BrowserRoutes:
         self,
         app: Any,
         *,
-        connections: PersonalConnections,
+        connections: PersonalConnections | CredentialConnections,
         allowed_hosts: tuple[str, ...] = (),
     ) -> None:
         self.app = app

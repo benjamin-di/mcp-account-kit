@@ -1,0 +1,424 @@
+"""Boundary tests for ``CredentialConnections`` with a real ``BrowserAuth`` session store and a real backend.
+
+The backend stores credentials in a real ``CredentialStore``; ``BrowserAuth`` reads seeded browser session rows,
+so identity, ``Origin`` and freshness checks run through the production ``signin-window`` code paths.
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+from signin_window.oidc import BrowserAuth, OIDCConfig
+from starlette.testclient import TestClient
+
+from mcp_account_kit.connections import (
+    CredentialConnections,
+    CredentialForm,
+    CredentialResult,
+    PersonalConnectionsConfig,
+    subject_person_id,
+)
+from mcp_account_kit.credentials import CredentialStore
+
+ISSUER = "https://id.example.test"
+PUBLIC = "https://example.test"
+ORIGIN = {"Origin": PUBLIC}
+MATERIAL = "synthetic-token-7f3a9c\nline-two"
+KEY = b"s" * 32
+
+
+@dataclass
+class _StoreBackend:
+    """Provider-like backend persisting validated material in per-person ``CredentialStore`` files."""
+
+    root: Path
+    attempts: dict[str, str] = field(default_factory=dict)
+    calls: list[tuple[str, str, str]] = field(default_factory=list)
+    disconnected: set[str] = field(default_factory=set)
+    reject_with: str | None = None
+    raise_with: Exception | None = None
+
+    def store(self, person_id: str) -> CredentialStore:
+        return CredentialStore(
+            self.root / person_id / "credential.bin", key=KEY, aad_prefix=f"example:credential:{person_id}"
+        )
+
+    def ensure_person(self, person_id: str, *, identity: Any, label: str | None = None, explicit: bool = False) -> None:
+        return None
+
+    def is_disconnected(self, person_id: str) -> bool:
+        return person_id in self.disconnected
+
+    def is_signed_in(self, person_id: str) -> bool:
+        return self.store(person_id).load() is not None
+
+    def begin_connect(self, person_id: str) -> str:
+        attempt = secrets.token_hex(8)
+        self.attempts[person_id] = attempt
+        return attempt
+
+    def publish_credential(self, person_id: str, *, material: str, expected_attempt: str) -> CredentialResult:
+        self.calls.append((person_id, material, expected_attempt))
+        if self.raise_with is not None:
+            raise self.raise_with
+        if expected_attempt != self.attempts.get(person_id):
+            return CredentialResult(False, "This attempt expired; try again.")
+        if self.reject_with is not None:
+            return CredentialResult(False, self.reject_with)
+        self.store(person_id).save(material, subject="account-1")
+        self.disconnected.discard(person_id)
+        return CredentialResult(True, "Connected as account-1.")
+
+    def disconnect(self, person_id: str) -> None:
+        self.store(person_id).clear()
+        self.disconnected.add(person_id)
+
+
+def _config(tmp_path: Path, *, display: str = "Example", public_url: str = PUBLIC) -> PersonalConnectionsConfig:
+    return PersonalConnectionsConfig(
+        service_name="example",
+        display_name=display,
+        intro_text="Upload your <credential> file.",
+        env_prefix="EXAMPLE",
+        public_url=public_url,
+        login_url="",
+        login_token="",
+        state_dir=tmp_path / "state",
+        subject_mode=True,
+    )
+
+
+def _auth(tmp_path: Path, public_url: str = PUBLIC) -> BrowserAuth:
+    return BrowserAuth(
+        OIDCConfig(
+            ISSUER,
+            "example-connections",
+            public_url,
+            tmp_path / "browser",
+            cookie_name="__Host-example-connections",
+            claim_names=(),
+        )
+    )
+
+
+FORM = CredentialForm(
+    title="Upload <your> credential",
+    instructions=("Export it from the app & paste it here.", "Step <two>."),
+    accept=".txt",
+    max_bytes=4096,
+)
+
+
+@dataclass
+class _Harness:
+    client: TestClient
+    backend: _StoreBackend
+    auth: BrowserAuth
+    person: str
+
+    def sign_in(self, *, fresh: bool = True, sub: str = "user-1") -> None:
+        sid = secrets.token_urlsafe(32)
+        now = time.time()
+        self.auth.store.save(
+            sid,
+            {
+                "issuer": ISSUER,
+                "sub": sub,
+                "name": "User One",
+                "groups": [],
+                "claims": {},
+                "expires": now + 3600,
+                "reauthenticated_at": now if fresh else now - 3600,
+            },
+        )
+        self.client.cookies.set(self.auth.cookie, sid)
+
+
+def _harness(tmp_path: Path, *, form: CredentialForm = FORM, display: str = "Example") -> _Harness:
+    backend = _StoreBackend(tmp_path / "people")
+    auth = _auth(tmp_path)
+    conns = CredentialConnections(backend, _config(tmp_path, display=display), form, auth=auth)
+    client = TestClient(conns.build_app(), base_url=PUBLIC)
+    return _Harness(client, backend, auth, subject_person_id(ISSUER, "user-1"))
+
+
+def _paste(h: _Harness, text: str, **kw: Any) -> Any:
+    return h.client.post(
+        "/connections/submit",
+        data={"credential_text": text},
+        files={"credential_file": ("", b"", "application/octet-stream")},
+        headers=kw.pop("headers", ORIGIN),
+        follow_redirects=False,
+    )
+
+
+def _upload(h: _Harness, content: bytes, **kw: Any) -> Any:
+    return h.client.post(
+        "/connections/submit",
+        data={"credential_text": ""},
+        files={"credential_file": ("credential.txt", content, "text/plain")},
+        headers=kw.pop("headers", ORIGIN),
+        follow_redirects=False,
+    )
+
+
+def _assert_nothing_stored(h: _Harness) -> None:
+    assert h.backend.store(h.person).load() is None
+
+
+def test_constructor_does_not_require_login_relay(tmp_path: Path) -> None:
+    h = _harness(tmp_path)  # empty login_url/login_token are accepted
+    assert h.client.get("/connections/", follow_redirects=False).status_code == 303
+    from mcp_account_kit import connections
+
+    source = Path(connections.__file__).read_text(encoding="utf-8")
+    cred_src = source[source.index("class CredentialConnections") :]
+    assert "signin_window.relay" not in cred_src
+    assert "signin_window.client" not in cred_src
+
+
+def test_root_and_anonymous_index_redirect(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    root = h.client.get("/", follow_redirects=False)
+    assert root.status_code == 303 and root.headers["location"] == "/connections/"
+    bare = h.client.get("/connections", follow_redirects=False)
+    assert bare.status_code == 303 and bare.headers["location"] == "/connections/"
+    idx = h.client.get("/connections/", follow_redirects=False)
+    assert idx.status_code == 303 and idx.headers["location"] == "/connections/login"
+
+
+def test_anonymous_submit_refused(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    resp = _paste(h, MATERIAL)
+    assert resp.status_code == 401
+    assert h.backend.calls == [] and h.backend.attempts == {}
+    _assert_nothing_stored(h)
+    assert MATERIAL not in resp.text
+
+
+def test_wrong_origin_refused(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    for headers in ({"Origin": "https://evil.example.test"}, {}):
+        resp = _paste(h, MATERIAL, headers=headers)
+        assert resp.status_code == 403
+        assert MATERIAL not in resp.text
+    assert h.backend.calls == [] and h.backend.attempts == {}
+    _assert_nothing_stored(h)
+
+
+def test_stale_sign_in_requires_reauth_and_backend_not_called(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in(fresh=False)
+    resp = _paste(h, MATERIAL)
+    assert resp.status_code == 403
+    assert "/connections/login?reauth=1" in resp.text
+    assert MATERIAL not in resp.text
+    assert h.backend.calls == [] and h.backend.attempts == {}
+    _assert_nothing_stored(h)
+
+
+@pytest.mark.parametrize("which", ["both", "neither", "whitespace"])
+def test_exactly_one_field_required(tmp_path: Path, which: str) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    if which == "both":
+        resp = h.client.post(
+            "/connections/submit",
+            data={"credential_text": MATERIAL},
+            files={"credential_file": ("c.txt", MATERIAL.encode(), "text/plain")},
+            headers=ORIGIN,
+        )
+    elif which == "neither":
+        resp = _paste(h, "")
+    else:
+        resp = _paste(h, "  \n\t ")
+    assert resp.status_code == 400
+    assert resp.headers["cache-control"] == "no-store"
+    assert MATERIAL not in resp.text
+    assert h.backend.calls == [] and h.backend.attempts == {}
+    _assert_nothing_stored(h)
+
+
+def test_oversize_upload_413_and_backend_not_called(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    big = b"A" * (FORM.max_bytes + 1)
+    resp = _upload(h, big)
+    assert resp.status_code == 413
+    resp = _paste(h, "B" * (FORM.max_bytes + 1))
+    assert resp.status_code == 413
+    # Far beyond the cap: rejected while streaming, before the multipart body is fully parsed.
+    resp = _upload(h, b"C" * (FORM.max_bytes * 64))
+    assert resp.status_code == 413
+    assert h.backend.calls == [] and h.backend.attempts == {}
+    _assert_nothing_stored(h)
+
+
+def test_oversize_chunked_body_without_length_413(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+
+    def body() -> Any:
+        yield b'--b\r\nContent-Disposition: form-data; name="credential_file"; filename="c.txt"\r\n\r\n'
+        for _ in range(64):
+            yield b"E" * FORM.max_bytes
+        yield b"\r\n--b--\r\n"
+
+    resp = h.client.post(
+        "/connections/submit",
+        content=body(),
+        headers={**ORIGIN, "Content-Type": "multipart/form-data; boundary=b"},
+    )
+    assert resp.status_code == 413
+    assert h.backend.calls == [] and h.backend.attempts == {}
+    _assert_nothing_stored(h)
+
+
+def test_exact_cap_is_accepted(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    material = "D" * FORM.max_bytes
+    resp = _upload(h, material.encode())
+    assert resp.status_code == 200
+    assert h.backend.calls[0][1] == material
+
+
+def test_invalid_utf8_400(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    resp = _upload(h, b"token-\xff\xfe-bytes")
+    assert resp.status_code == 400
+    assert "UTF-8" in resp.text
+    assert h.backend.calls == [] and h.backend.attempts == {}
+    _assert_nothing_stored(h)
+
+
+def test_backend_rejection_message_shown_escaped_nothing_stored(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    h.backend.reject_with = "<script>alert(1)</script> was not accepted"
+    resp = _paste(h, MATERIAL)
+    assert resp.status_code == 422
+    assert resp.headers["cache-control"] == "no-store"
+    assert "<script>alert(1)</script>" not in resp.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; was not accepted" in resp.text
+    assert MATERIAL not in resp.text
+    assert len(h.backend.calls) == 1
+    _assert_nothing_stored(h)
+
+
+def test_backend_exception_502_without_material(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    h = _harness(tmp_path)
+    h.sign_in()
+    h.backend.raise_with = RuntimeError(f"provider echoed {MATERIAL}")
+    resp = _paste(h, MATERIAL)
+    assert resp.status_code == 502
+    assert resp.headers["cache-control"] == "no-store"
+    assert MATERIAL not in resp.text
+    assert "provider echoed" not in resp.text
+    assert len(h.backend.calls) == 1
+    _assert_nothing_stored(h)
+    for record in caplog.records:
+        trace = logging.Formatter().formatException(record.exc_info) if record.exc_info else ""
+        rendered = record.getMessage() + trace
+        assert "synthetic-token" not in rendered
+
+
+def test_success_passes_exact_material_and_attempt(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    h = _harness(tmp_path)
+    h.sign_in()
+    resp = _upload(h, b"\xef\xbb\xbf" + MATERIAL.encode())
+    assert resp.status_code == 200
+    assert resp.headers["cache-control"] == "no-store"
+    assert "Connected as account-1." in resp.text
+    assert "synthetic-token" not in resp.text
+    assert h.backend.calls == [(h.person, MATERIAL, h.backend.attempts[h.person])]
+    stored = h.backend.store(h.person).load()
+    assert stored is not None and stored.secret == MATERIAL
+
+    # Pasted text works the same way and gets a new attempt.
+    first_attempt = h.backend.attempts[h.person]
+    resp = _paste(h, MATERIAL)
+    assert resp.status_code == 200
+    assert h.backend.calls[-1] == (h.person, MATERIAL, h.backend.attempts[h.person])
+    assert h.backend.attempts[h.person] != first_attempt
+
+    page = h.client.get("/connections/")
+    assert "Connected" in page.text and "Disconnect" in page.text
+    assert "synthetic-token" not in page.text
+    for record in caplog.records:
+        assert "synthetic-token" not in record.getMessage()
+
+
+def test_disconnect_requires_identity_and_origin(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    h.sign_in()
+    assert _paste(h, MATERIAL).status_code == 200
+    assert h.backend.store(h.person).load() is not None
+
+    bad = h.client.post("/connections/disconnect", headers={"Origin": "https://evil.example.test"})
+    assert bad.status_code == 403
+    assert h.backend.store(h.person).load() is not None
+
+    h.client.cookies.clear()
+    anon = h.client.post("/connections/disconnect", headers=ORIGIN)
+    assert anon.status_code == 401
+    assert h.backend.store(h.person).load() is not None
+
+    h.sign_in()
+    ok = h.client.post("/connections/disconnect", headers=ORIGIN, follow_redirects=False)
+    assert ok.status_code == 303 and ok.headers["location"] == "/connections/"
+    assert ok.headers["cache-control"] == "no-store"
+    _assert_nothing_stored(h)
+    assert h.person in h.backend.disconnected
+
+
+def test_page_escapes_display_strings_and_renders_form(tmp_path: Path) -> None:
+    form = CredentialForm(
+        title="Upload <b>credential</b>",
+        instructions=("Open <app> & export",),
+        file_label="File <x>",
+        paste_label="Paste <y>",
+        accept='.txt" onclick="x',
+        max_bytes=2048,
+    )
+    h = _harness(tmp_path, form=form, display="Ex<ample>")
+    h.sign_in()
+    page = h.client.get("/connections/")
+    assert page.status_code == 200
+    assert page.headers["cache-control"] == "no-store"
+    text = page.text
+    for raw in ("<b>credential</b>", "<app>", "File <x>", "Paste <y>", "Ex<ample>", '" onclick="x'):
+        assert raw not in text
+    assert "Upload &lt;b&gt;credential&lt;/b&gt;" in text
+    assert "Open &lt;app&gt; &amp; export" in text
+    assert 'enctype="multipart/form-data"' in text
+    assert 'name="credential_file"' in text and 'name="credential_text"' in text
+    assert 'action="/connections/submit"' in text
+    assert 'action="/connections/logout"' in text
+    assert "Disconnect" not in text  # not connected yet
+
+
+def test_subpath_prefix_routes(tmp_path: Path) -> None:
+    backend = _StoreBackend(tmp_path / "people")
+    public = PUBLIC + "/sub"
+    auth = _auth(tmp_path, public)
+    conns = CredentialConnections(backend, _config(tmp_path, public_url=public), FORM, auth=auth)
+    client = TestClient(conns.build_app(), base_url=PUBLIC)
+    h = _Harness(client, backend, auth, subject_person_id(ISSUER, "user-1"))
+    h.sign_in()
+    assert client.get("/sub/", follow_redirects=False).headers["location"] == "/sub/connections/"
+    page = client.get("/sub/connections/")
+    assert 'action="/sub/connections/submit"' in page.text
+    resp = client.post("/sub/connections/submit", data={"credential_text": MATERIAL}, headers=ORIGIN)
+    assert resp.status_code == 200
+    assert backend.calls == [(h.person, MATERIAL, backend.attempts[h.person])]
