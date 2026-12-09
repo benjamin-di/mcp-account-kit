@@ -2,6 +2,14 @@
 
 All notable changes to `mcp-account-kit` are documented in this file.
 
+## 0.4.0
+
+- `connections`: `CredentialForm.decode_file` lets a provider turn an uploaded
+  file's raw bytes into the credential text (for example one member of a ZIP
+  export); raise `CredentialFileError` with a person-safe message to refuse
+  it. The decoder runs in a worker thread; a blank result or one over
+  `max_bytes` is refused. Pasted text is unchanged (strict UTF-8).
+
 ## 0.3.0
 
 - `credentials`: `CredentialStore` keeps one provider credential (API token or

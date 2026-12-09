@@ -1,6 +1,6 @@
 [project]
 name = "mcp-account-kit"
-version = "0.3.0"
+version = "0.4.0"
 description = "Provider-neutral runtime kit for cookie-handover MCP account servers"
 readme = "README.md"
 license = "MIT"
