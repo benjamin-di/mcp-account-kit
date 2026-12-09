@@ -22,6 +22,7 @@ from starlette.testclient import TestClient
 
 from mcp_account_kit.connections import (
     CredentialConnections,
+    CredentialFileError,
     CredentialForm,
     CredentialResult,
     PersonalConnectionsConfig,
@@ -718,3 +719,95 @@ def test_non_form_data_disposition_rejected(tmp_path: Path) -> None:
     response = h.client.post("/connections/submit", content=body, headers=headers, follow_redirects=False)
     assert response.status_code == 400
     assert h.backend.calls == []
+
+
+# --- CredentialForm.decode_file ------------------------------------------------------------------------------------
+
+
+def _decoder(raw: bytes) -> str:
+    if raw.startswith(b"PK"):
+        return MATERIAL
+    if raw == b"refuse":
+        raise CredentialFileError("That archive has no credential file.")
+    if raw == b"blank":
+        return "  "
+    if raw == b"big":
+        return "x" * 5000
+    if raw == b"boom":
+        raise RuntimeError("secret-material-in-message")
+    return raw.decode("utf-8")
+
+
+def _decoding_harness(tmp_path: Path) -> _Harness:
+    form = CredentialForm(title="Upload", instructions=(), accept=".txt,.zip", max_bytes=4096, decode_file=_decoder)
+    h = _harness(tmp_path, form=form)
+    h.sign_in()
+    return h
+
+
+def test_decode_file_turns_binary_upload_into_material(tmp_path: Path) -> None:
+    h = _decoding_harness(tmp_path)
+    resp = _upload(h, b"PK\x03\x04\xff\xfe binary")
+    assert resp.status_code == 200
+    assert h.backend.calls == [(h.person, MATERIAL, h.backend.attempts[h.person])]
+
+
+def test_decode_file_refusal_message_is_shown(tmp_path: Path) -> None:
+    h = _decoding_harness(tmp_path)
+    resp = _upload(h, b"refuse")
+    assert resp.status_code == 400
+    assert "That archive has no credential file." in resp.text
+    assert h.backend.calls == []
+    _assert_nothing_stored(h)
+
+
+def test_decode_file_unexpected_error_is_not_echoed(tmp_path: Path, caplog: Any) -> None:
+    h = _decoding_harness(tmp_path)
+    resp = _upload(h, b"boom")
+    assert resp.status_code == 400
+    assert "secret-material-in-message" not in resp.text
+    assert "secret-material-in-message" not in caplog.text
+    assert h.backend.calls == []
+
+
+def test_decode_file_does_not_apply_to_pasted_text(tmp_path: Path) -> None:
+    h = _decoding_harness(tmp_path)
+    resp = _paste(h, "refuse")
+    assert resp.status_code == 200
+    assert h.backend.calls == [(h.person, "refuse", h.backend.attempts[h.person])]
+
+
+def test_decode_file_still_bounded_by_max_bytes(tmp_path: Path) -> None:
+    h = _decoding_harness(tmp_path)
+    resp = _upload(h, b"PK" + b"x" * 5000)
+    assert resp.status_code == 413
+    assert h.backend.calls == []
+
+
+@pytest.mark.parametrize(("raw", "status"), [(b"blank", 400), (b"big", 413)])
+def test_decode_file_result_is_bounded_and_non_blank(tmp_path: Path, raw: bytes, status: int) -> None:
+    h = _decoding_harness(tmp_path)
+    resp = _upload(h, raw)
+    assert resp.status_code == status
+    assert h.backend.calls == []
+
+
+def test_decode_file_runs_off_the_event_loop_thread(tmp_path: Path) -> None:
+    import asyncio
+
+    seen: list[bool] = []
+
+    def decoder(raw: bytes) -> str:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            seen.append(True)  # worker thread: no running loop
+        else:
+            seen.append(False)
+        return MATERIAL
+
+    form = CredentialForm(title="Upload", instructions=(), max_bytes=4096, decode_file=decoder)
+    h = _harness(tmp_path, form=form)
+    h.sign_in()
+    assert _upload(h, b"PK\x03\x04").status_code == 200
+    assert seen == [True]

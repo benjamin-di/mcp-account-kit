@@ -46,6 +46,10 @@ expected_attempt)` checks the material with the provider and returns `Credential
 is shown escaped and must never contain the credential. Submits need a verified identity, the page's `Origin`
 and a sign-in confirmed within five minutes; a `multipart/form-data` body with exactly one of file or text; at
 most `max_bytes` (default 1 MiB) of strict UTF-8. The body is parsed in memory and never spooled to disk.
+Set `CredentialForm.decode_file` to turn an uploaded file's raw bytes into the credential text yourself (for
+example to pick one member out of an app's ZIP export, bounding what you decompress); raise
+`CredentialFileError("person-safe message")` to refuse the file. The decoder runs in a worker thread and must
+bound its own work; a blank result or one over `max_bytes` is refused. Pasted text is always strict UTF-8.
 
 `CredentialStore(path, key=..., aad_prefix=f"my-mcp:credential:{person_id}")` stores the credential sealed with
 AES-256-GCM (`key` is 32 bytes; `None` writes plaintext for local single-user use). Include the person id in

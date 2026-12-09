@@ -12,7 +12,7 @@ import hashlib
 import html
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -416,6 +416,15 @@ class CredentialForm:
     paste_label: str = "Or paste"
     accept: str = ".txt"
     max_bytes: int = 1_048_576
+    # Optional: turn the uploaded file's raw bytes (at most ``max_bytes``) into the credential text, e.g. pick one
+    # member out of a ZIP export. Raise ``CredentialFileError`` with a person-safe message to refuse the file; any
+    # other exception is reported as unreadable. It runs in a worker thread and must bound its own work; its result
+    # is refused when blank or larger than ``max_bytes``. Pasted text is always strict UTF-8. ``None``: strict UTF-8.
+    decode_file: Callable[[bytes], str] | None = None
+
+
+class CredentialFileError(ValueError):
+    """Raised by ``CredentialForm.decode_file`` to refuse an upload; the message is shown to the person."""
 
 
 class CredentialConnectionsBackend(Protocol):
@@ -676,10 +685,15 @@ class CredentialConnections(_OwnerConnections[CredentialConnectionsBackend]):
         if (files and not files[0].is_file and files[0].data) or (texts and texts[0].is_file):
             raise _SubmitRejected(400, _UNREADABLE)
         decoded: list[str] = []
-        for parts in (files, texts):
+        for kind, parts in (("file", files), ("text", texts)):
             raw = bytes(parts[0].data) if parts else b""
             if len(raw) > max_bytes:
                 raise too_large
+            if kind == "file" and raw and self.form.decode_file is not None:
+                from starlette.concurrency import run_in_threadpool
+
+                decoded.append(await run_in_threadpool(self._decode_file, raw))
+                continue
             try:
                 decoded.append(raw.decode("utf-8-sig"))
             except UnicodeDecodeError:
@@ -689,6 +703,22 @@ class CredentialConnections(_OwnerConnections[CredentialConnectionsBackend]):
         if has_file == has_text:
             raise _SubmitRejected(400, "Upload a file or paste the credential, not both.")
         return from_file if has_file else from_text
+
+    def _decode_file(self, raw: bytes) -> str:
+        """Apply ``CredentialForm.decode_file``; never echo the material or an unexpected exception's text."""
+        assert self.form.decode_file is not None
+        try:
+            text = self.form.decode_file(raw)
+        except CredentialFileError as exc:
+            raise _SubmitRejected(400, str(exc) or _UNREADABLE) from None
+        except Exception as exc:
+            _log.warning("credential file decoder failed: %s", type(exc).__name__)
+            raise _SubmitRejected(400, _UNREADABLE) from None
+        if not isinstance(text, str) or not text.strip():
+            raise _SubmitRejected(400, _UNREADABLE)
+        if len(text.encode("utf-8")) > self.form.max_bytes:
+            raise _SubmitRejected(413, f"The credential is larger than {self.form.max_bytes} bytes.")
+        return text
 
     async def _submit(self, request: Any) -> Any:
         from starlette.concurrency import run_in_threadpool
