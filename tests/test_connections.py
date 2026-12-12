@@ -169,7 +169,7 @@ def test_browser_routes_host_validation_and_unauthenticated_redirect(tmp_path: P
     # Unauthenticated /connections/ redirects 303 to /connections/login
     idx = client.get("/connections/", headers={"Host": "example.com"}, follow_redirects=False)
     assert idx.status_code == 303
-    assert idx.headers["location"] == "/connections/login"
+    assert idx.headers["location"] == "/connections/login?automatic=1"
     assert idx.headers["cache-control"] == "no-store"
 
     # Non-browser route passes through to inner app

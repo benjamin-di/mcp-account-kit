@@ -2,6 +2,10 @@
 
 All notable changes to `mcp-account-kit` are documented in this file.
 
+## 0.4.1
+
+- Mark page entry as automatic so a deliberate local sign-out persists with signin-window 0.21. Permit library versions through 0.21.
+
 ## 0.4.0
 
 - `connections`: `CredentialForm.decode_file` lets a provider turn an uploaded

@@ -1,6 +1,6 @@
 [project]
 name = "mcp-account-kit"
-version = "0.4.0"
+version = "0.4.1"
 description = "Provider-neutral runtime kit for cookie-handover MCP account servers"
 readme = "README.md"
 license = "MIT"
@@ -32,17 +32,17 @@ Issues = "https://github.com/benjamin-di/mcp-account-kit/issues"
 
 [project.optional-dependencies]
 web = [
-    "signin-window[oidc]>=0.17.1,<0.18",
+    "signin-window[oidc]>=0.17.1,<0.22",
     "account-connections>=1.7.2,<2",
     "python-multipart>=0.0.18",
     "starlette>=0.40",
 ]
 login = [
-    "signin-window>=0.17.1,<0.18",
+    "signin-window>=0.17.1,<0.22",
     "uvicorn>=0.30",
 ]
 login-base = [
-    "signin-window>=0.17.1,<0.18",
+    "signin-window>=0.17.1,<0.22",
     "uvicorn>=0.30",
     "patchright==1.61.2",
 ]
@@ -53,7 +53,7 @@ dev = [
     "ruff>=0.14",
     "mypy>=1.14",
     "httpx>=0.28",
-    "signin-window[oidc]>=0.17.1,<0.18",
+    "signin-window[oidc]>=0.17.1,<0.22",
     "account-connections>=1.7.2,<2",
     "python-multipart>=0.0.18",
     "starlette>=0.40",

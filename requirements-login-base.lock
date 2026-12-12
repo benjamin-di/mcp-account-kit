@@ -765,9 +765,9 @@ rpds-py==2026.9.1 \
     # via
     #   jsonschema
     #   referencing
-signin-window==0.17.1 \
-    --hash=sha256:6aff0bbc8f016caf6028faaf45292edef3336db4bf31e6c4f67db311cae176c0 \
-    --hash=sha256:96ee2aa7e1f58917c3477ac06d4e3eae29c380b3914bd9fcdda732c592743c79
+signin-window==0.21.0 \
+    --hash=sha256:0e39fc658960e11f35e57a5bb9f0021cd4137f61eef11faf2694fc67b266dee1 \
+    --hash=sha256:cd17adf90bb7f9d83ad18708eff0beb71ab33b229b141ba2c26bbc5f69990ec6
     # via mcp-account-kit
 sse-starlette==3.7.1 \
     --hash=sha256:9a8256e3e80a0fdc8d1dec14f2bb0b3f304c99f23a6d4d26c61ff50145761597 \

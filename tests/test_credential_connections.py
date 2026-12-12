@@ -208,7 +208,7 @@ def test_root_and_anonymous_index_redirect(tmp_path: Path) -> None:
     bare = h.client.get("/connections", follow_redirects=False)
     assert bare.status_code == 303 and bare.headers["location"] == "/connections/"
     idx = h.client.get("/connections/", follow_redirects=False)
-    assert idx.status_code == 303 and idx.headers["location"] == "/connections/login"
+    assert idx.status_code == 303 and idx.headers["location"] == "/connections/login?automatic=1"
 
 
 def test_anonymous_submit_refused(tmp_path: Path) -> None:

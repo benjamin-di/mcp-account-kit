@@ -321,7 +321,9 @@ class PersonalConnections(_OwnerConnections[ConnectionsAccountBackend]):
 
         ident = self.auth.identity(request)
         if not isinstance(ident, dict):
-            return RedirectResponse(url=f"{self.path}login", status_code=303, headers={"Cache-Control": "no-store"})
+            return RedirectResponse(
+                url=f"{self.path}login?automatic=1", status_code=303, headers={"Cache-Control": "no-store"}
+            )
         try:
             person = self._person_id(ident)
         except ConnectionsConfigError:
@@ -628,7 +630,9 @@ class CredentialConnections(_OwnerConnections[CredentialConnectionsBackend]):
 
         ident = self.auth.identity(request)
         if not isinstance(ident, dict):
-            return RedirectResponse(url=f"{self.path}login", status_code=303, headers={"Cache-Control": "no-store"})
+            return RedirectResponse(
+                url=f"{self.path}login?automatic=1", status_code=303, headers={"Cache-Control": "no-store"}
+            )
         try:
             person = self._person_id(ident)
         except ConnectionsConfigError:
