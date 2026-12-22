@@ -343,6 +343,7 @@ idna==3.20 \
     #   anyio
     #   email-validator
     #   httpx2
+    #   signin-window
 joserfc==1.8.0 \
     --hash=sha256:176b836ac7ed9a46a88629e24076314b475f33a75d0bad7f26146e572eed7c79 \
     --hash=sha256:cbf03cb2c6db8cc5289f1ef8718842e53dba244b4c0de5fefa0c0eaee4bde8db
@@ -765,9 +766,9 @@ rpds-py==2026.9.1 \
     # via
     #   jsonschema
     #   referencing
-signin-window==0.21.0 \
-    --hash=sha256:0e39fc658960e11f35e57a5bb9f0021cd4137f61eef11faf2694fc67b266dee1 \
-    --hash=sha256:cd17adf90bb7f9d83ad18708eff0beb71ab33b229b141ba2c26bbc5f69990ec6
+signin-window==1.0.0 \
+    --hash=sha256:1cc6cd7b03984d1c568743bd2cf69747c80b582cea890dcab8fe2d347f32aadc \
+    --hash=sha256:86a23817c390047fc1f1797e374fa854ae4b2ac9c7afc85b01901c80aae448f7
     # via mcp-account-kit
 sse-starlette==3.7.1 \
     --hash=sha256:9a8256e3e80a0fdc8d1dec14f2bb0b3f304c99f23a6d4d26c61ff50145761597 \

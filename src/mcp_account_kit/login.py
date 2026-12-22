@@ -103,6 +103,8 @@ def serve_login_app(
             minutes=minutes,
             xvfb=source.get(f"{prefix}_LOGIN_XVFB") or "Xvfb",
             x11vnc=source.get(f"{prefix}_LOGIN_X11VNC") or "x11vnc",
+            # The relay in the server follows every window; one nobody follows (a crash, a lost reply) frees its slot.
+            abandon_after=120,
         )
         novnc = Path(source.get(f"{prefix}_LOGIN_NOVNC") or source.get("MCP_LOGIN_NOVNC") or "/opt/novnc")
         if not (novnc / "vnc.html").is_file():
