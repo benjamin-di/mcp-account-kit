@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -395,3 +397,50 @@ def test_start_redirect_has_no_store_and_relay_page_text_wired(tmp_path: Path) -
     assert start.status_code == 303
     assert start.headers["location"] == "https://example.com/sub/connect/tok"
     assert start.headers["cache-control"] == "no-store"
+
+
+def test_a_finished_sign_in_is_saved_after_the_page_closes_and_shutdown_waits_for_the_relay(tmp_path: Path) -> None:
+    """The host's lifespan runs the relay's: without it, only the open page would notice that a sign-in finished."""
+    conns = PersonalConnections(_FakeBackend(), _make_config(tmp_path), auth=_FakeAuth(ident=None))
+    events: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def relay_lifespan():
+        events.append("relay up")
+        try:
+            yield
+        finally:
+            await asyncio.sleep(0.05)
+            events.append("relay down")
+
+    conns.relay.lifespan = relay_lifespan
+
+    async def inner(scope, receive, send):
+        assert scope["type"] == "lifespan"
+        await receive()
+        events.append("app up")
+        await send({"type": "lifespan.startup.complete"})
+        await receive()
+        events.append("app down")
+        await send({"type": "lifespan.shutdown.complete"})
+
+    async def run() -> None:
+        incoming = iter(["lifespan.startup", "lifespan.shutdown"])
+
+        async def receive():
+            return {"type": next(incoming)}
+
+        async def send(message):
+            events.append(message["type"])
+
+        await BrowserRoutes(inner, connections=conns)({"type": "lifespan"}, receive, send)
+
+    asyncio.run(run())
+    assert events == [
+        "relay up",
+        "app up",
+        "lifespan.startup.complete",
+        "app down",
+        "relay down",  # before the server is told it may exit
+        "lifespan.shutdown.complete",
+    ]
