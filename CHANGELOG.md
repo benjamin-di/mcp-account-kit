@@ -2,6 +2,19 @@
 
 All notable changes to `mcp-account-kit` are documented in this file.
 
+## 0.4.2
+
+- `BrowserRoutes` runs the sign-in relay for the life of the server and closes
+  open sign-in windows before shutdown completes. Before, only an open sign-in
+  page noticed that a sign-in had finished: someone who signed in and closed
+  the page, or whose phone went to sleep, lost it. Pass ASGI `lifespan` events
+  through `BrowserRoutes`, as `uvicorn` does when it wraps the whole
+  application.
+- `serve_login_app` cancels a sign-in window that no relay has asked for in two
+  minutes, so a server that crashed during a sign-in no longer blocks the next
+  one. Upgrade the server together with, or before, its login service.
+- Move to signin-window 1.x.
+
 ## 0.4.1
 
 - Mark page entry as automatic so a deliberate local sign-out persists with signin-window 0.21. Permit library versions through 0.21.
